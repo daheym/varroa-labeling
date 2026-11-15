@@ -449,3 +449,6 @@ details.tool-section > summary {
     display: none;
   }
 }
+
+.mite-card .mite-confidence { position: absolute; top: 3px; right: 3px; margin: 0; padding: 2px 4px; border-radius: 3px; background: #11151bcc; color: #fff; font-size: 10px; line-height: 1.2; pointer-events: none; }
+.mite-card .mite-flag, .mite-card .mite-confirmed, .mite-card .prediction-not-mite { right: auto; left: 3px; }

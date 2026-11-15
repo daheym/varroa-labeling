@@ -4,6 +4,14 @@ Local React + TypeScript + Vite / FastAPI annotation workspace. Inference can be
 
 ## Setup
 
+After the one-time installation below, start both servers from PowerShell with:
+
+```powershell
+.\start.ps1
+```
+
+This opens separate backend and frontend terminals without installing dependencies. Press Ctrl+C in each terminal to stop its server.
+
 From the repository root, in PowerShell:
 
 ```powershell

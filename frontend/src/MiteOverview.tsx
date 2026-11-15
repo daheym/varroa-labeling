@@ -323,6 +323,10 @@ export default function MiteOverview({ view, setView, openSource, documentUpdate
       <div className="mite-grid" style={{ "--crop-size": `${size}px` } as CSSProperties}>
         {filtered.slice(visiblePage * 500, (visiblePage + 1) * 500).map(item => {
           const status = outcomeStatus(item, split);
+          const confidences = item.outcomes
+            .filter(outcome => !split || outcome.split === split)
+            .flatMap(outcome => outcome.confidence == null ? [] : [outcome.confidence]);
+          const confidence = confidences.length ? Math.max(...confidences) : null;
           const annotation = data.annotation_states[item.id];
           const removed = annotation?.status === "removed";
           const legacy = item.review_key && data.reviews[item.review_key] && annotation?.status === "present";
@@ -333,6 +337,10 @@ export default function MiteOverview({ view, setView, openSource, documentUpdate
             aria-label={`${names[status]}, ${item.splits.join(" and ") || "unused"}, ${item.source_id}, x ${item.x.toFixed(1)}, y ${item.y.toFixed(1)}${removed ? ", label removed" : ""}${confirmed ? ", confirmed mite" : rejected ? ", reviewed: not a mite" : reviewStatus === "unreviewed" ? ", unreviewed" : ""}`}>
             <TileCrop src={imageUrl(item)} alt="" region={item.crop_bounds}
               tiles={data.tile_layouts?.[item.source_id]?.tiles || []} highlightedTileIds={tileIds(item)} visible={tilesVisible} />
+            {confidence != null && <span className="mite-confidence"
+              title="Highest prediction confidence across tiles in the selected membership">
+              {(confidence * 100).toFixed(1)}%
+            </span>}
             {removed && <strong className="mite-flag" aria-hidden="true">×</strong>}
             {confirmed && <strong className="mite-confirmed" aria-hidden="true">✓</strong>}
             {rejected && <strong className="prediction-not-mite" aria-hidden="true">−</strong>}
