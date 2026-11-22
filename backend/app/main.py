@@ -3,11 +3,13 @@ import os
 import uuid
 import threading
 import logging
+import shutil
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-from fastapi import FastAPI, HTTPException, UploadFile
+from PIL import Image, ImageOps
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from .models import Document, Candidates, Corners, Effort, PredictionRequest, PredictionJobRequest, ResetConfirmation
 from .detector import (
@@ -19,7 +21,7 @@ from .detector import (
 )
 from .perspective import build_transform, transform_points, normalize_image
 from . import inspection
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 NORMALIZATION = json.loads(Path(os.environ.get('VARROA_NORMALIZATION_CONFIG',
@@ -28,7 +30,16 @@ NORMALIZATION = json.loads(Path(os.environ.get('VARROA_NORMALIZATION_CONFIG',
 ROOT = Path(os.environ.get('VARROA_DATA_DIR', Path(__file__).resolve().parents[2] / 'data'))
 for folder in ('images', 'corrected', 'annotations'):
     (ROOT / folder).mkdir(parents=True, exist_ok=True)
-app = FastAPI(title='Varroa annotation API')
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    for marker in (ROOT / 'review' / 'annotations').glob('*.promoting'):
+        finish_promotion(marker)
+    yield
+
+
+app = FastAPI(title='Varroa annotation API', lifespan=lifespan)
 lock = threading.RLock()
 detector = configured_detector(NORMALIZATION)
 prediction_jobs = {}
@@ -149,21 +160,48 @@ def path(image_id):
         uuid.UUID(image_id)
     except ValueError:
         raise HTTPException(404, 'Unknown image')
-    return ROOT / 'annotations' / f'{image_id}.json'
+    relative = Path('annotations') / f'{image_id}.json'
+    training_path = ROOT / relative
+    review_path = ROOT / 'review' / relative
+    return review_path if not training_path.is_file() and review_path.is_file() else training_path
+
+
+def storage_root(doc):
+    return ROOT / 'review' if doc.review_only else ROOT
+
+
+def read_document(p, review_only=False):
+    doc = Document.model_validate_json(p.read_text('utf-8'))
+    doc.review_only = review_only
+    return doc
 
 
 def read(image_id):
-    p = path(image_id)
-    if not p.exists():
-        raise HTTPException(404, 'Unknown image')
-    return Document.model_validate_json(p.read_text('utf-8'))
+    with lock:
+        p = path(image_id)
+        if not p.is_file():
+            raise HTTPException(404, 'Unknown image')
+        return read_document(p, review_only=p.parent.parent == ROOT / 'review')
 
 
 def write(doc):
-    p = path(doc.image_id)
+    p = storage_root(doc) / 'annotations' / f'{doc.image_id}.json'
     temporary = p.with_suffix('.tmp')
-    temporary.write_text(doc.model_dump_json(indent=2), encoding='utf-8')
+    # The sibling trainer reads these files with a strict schema.
+    temporary.write_text(doc.model_dump_json(indent=2, exclude={'review_only'}), encoding='utf-8')
     temporary.replace(p)
+
+
+def training_documents():
+    return [read_document(p) for p in (ROOT / 'annotations').glob('*.json')]
+
+
+def documents():
+    training = training_documents()
+    training_ids = {doc.image_id for doc in training}
+    return training + [read_document(p, review_only=True)
+                       for p in (ROOT / 'review' / 'annotations').glob('*.json')
+                       if p.stem not in training_ids]
 
 
 def validate_points(doc):
@@ -186,17 +224,19 @@ def normalization_config():
 
 @app.get('/api/images')
 def images():
-    return [json.loads(p.read_text('utf-8')) for p in (ROOT / 'annotations').glob('*.json')]
+    with lock:
+        return documents()
 
 
 def reset_document(doc):
-    history = ROOT / 'history'
+    root = storage_root(doc)
+    history = root / 'history'
     history.mkdir(exist_ok=True)
     (history / f'{doc.image_id}-{uuid.uuid4()}.json').write_text(doc.model_dump_json(indent=2), encoding='utf-8')
-    baseline = ROOT / 'prediction_history' / f'{doc.image_id}.json'
+    baseline = root / 'prediction_history' / f'{doc.image_id}.json'
     if baseline.exists():
         baseline.replace(history / f'{doc.image_id}-predictions-{uuid.uuid4()}.json')
-    before = ROOT / 'prediction_history' / f'{doc.image_id}.before.json'
+    before = root / 'prediction_history' / f'{doc.image_id}.before.json'
     if before.exists():
         before.replace(history / f'{doc.image_id}-before-{uuid.uuid4()}.json')
     doc.review_complete = False
@@ -205,7 +245,7 @@ def reset_document(doc):
     doc.model_version = None
     doc.effort = Effort()
     write(doc)
-    recovery = ROOT / 'annotation_reviews' / f'{doc.image_id}.json'
+    recovery = root / 'annotation_reviews' / f'{doc.image_id}.json'
     if recovery.exists():
         recovery.replace(history / f'{doc.image_id}-overview-recovery-{uuid.uuid4()}.json')
     return doc
@@ -215,11 +255,10 @@ def reset_document(doc):
 def reset_all(payload: ResetConfirmation):
     with lock:
         # Validate all documents before starting the destructive writes.
-        documents = [Document.model_validate_json(p.read_text('utf-8'))
-                     for p in (ROOT / 'annotations').glob('*.json')]
-        for doc in documents:
+        all_documents = documents()
+        for doc in all_documents:
             reset_document(doc)
-        return {'reset_images': len(documents)}
+        return {'reset_images': len(all_documents)}
 
 
 @app.post('/api/images/{image_id}/annotations/reset')
@@ -238,23 +277,24 @@ def discard_unreviewed_predictions(image_id: str):
         release_batch = not any(a.source == 'model' for a in retained + doc.rejected_predictions)
         if len(retained) == len(doc.annotations) and not (release_batch and doc.model_version):
             return doc
-        history = ROOT / 'history'
+        root = storage_root(doc)
+        history = root / 'history'
         history.mkdir(exist_ok=True)
         (history / f'{image_id}-discard-{uuid.uuid4()}.json').write_text(
             doc.model_dump_json(indent=2), encoding='utf-8')
         doc.annotations = retained
         if release_batch:
             doc.model_version = None
-            before = ROOT / 'prediction_history' / f'{image_id}.before.json'
+            before = root / 'prediction_history' / f'{image_id}.before.json'
             if before.exists():
                 previous = Document.model_validate_json(before.read_text('utf-8'))
                 # Restore completion only when the pre-prediction document is
                 # otherwise unchanged. Never overwrite edits made since inference.
-                exclude = {'review_complete', 'model_version'}
+                exclude = {'review_complete', 'model_version', 'review_only'}
                 if doc.model_dump(exclude=exclude) == previous.model_dump(exclude=exclude):
                     doc.review_complete = previous.review_complete
             for suffix in ('.json', '.before.json'):
-                artifact = ROOT / 'prediction_history' / f'{image_id}{suffix}'
+                artifact = root / 'prediction_history' / f'{image_id}{suffix}'
                 if artifact.exists():
                     artifact.replace(history / f'{image_id}-discard-{uuid.uuid4()}{suffix}')
         write(doc)
@@ -262,34 +302,48 @@ def discard_unreviewed_predictions(image_id: str):
 
 
 @app.post('/api/images')
-def upload(file: UploadFile):
+def upload(file: UploadFile, purpose: Literal['training', 'review'] = Form('training')):
+    with lock:
+        return store_image(file.file, file.filename or 'Image', str(uuid.uuid4()), purpose == 'review')
+
+
+def store_image(stream, filename, image_id, review_only, expected_size=None, corners=None):
     # Stream to disk; retain the exact uploaded bytes, including EXIF metadata.
-    image_id = str(uuid.uuid4())
-    original = ROOT / 'images' / f'{image_id}.original'
+    root = ROOT / 'review' if review_only else ROOT
+    for folder in ('images', 'corrected', 'annotations'):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    original = root / 'images' / f'{image_id}.original'
     size = 0
+    complete = False
     try:
         with original.open('wb') as out:
-            while chunk := file.file.read(1024 * 1024):
+            while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 if size > 200 * 1024 * 1024:
                     raise HTTPException(413, 'Maximum upload is 200 MB')
                 out.write(chunk)
-        with Image.open(original) as source:
-            if source.format not in ('JPEG', 'PNG'):
-                raise HTTPException(415, 'Only JPEG and PNG are supported')
-            oriented = ImageOps.exif_transpose(source).convert('RGB')
-            oriented.save(ROOT / 'images' / f'{image_id}.png')
-            width, height = oriented.size
-        doc = Document(image_id=image_id, filename=file.filename or 'Image', original_width=width, original_height=height)
-        with lock:
-            write(doc)
+        try:
+            with Image.open(original) as source:
+                if source.format not in ('JPEG', 'PNG'):
+                    raise HTTPException(415, 'Only JPEG and PNG are supported')
+                oriented = ImageOps.exif_transpose(source).convert('RGB')
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise HTTPException(415, 'Invalid or unsupported image') from exc
+        width, height = oriented.size
+        if expected_size is not None and (width, height) != expected_size:
+            raise HTTPException(422, 'Image dimensions differ from the review bundle')
+        oriented.save(root / 'images' / f'{image_id}.png')
+        doc = Document(image_id=image_id, filename=filename, original_width=width, original_height=height,
+                       review_only=review_only)
+        if corners is not None:
+            correct_document(doc, corners)
+        write(doc)
+        complete = True
         return doc
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
-        original.unlink(missing_ok=True)
-        raise HTTPException(415, 'Invalid or unsupported image') from exc
-    except HTTPException:
-        original.unlink(missing_ok=True)
-        raise
+    finally:
+        if not complete:
+            for artifact in image_artifacts(root, image_id):
+                artifact.unlink(missing_ok=True)
 
 
 @app.get('/api/images/{image_id}')
@@ -297,45 +351,112 @@ def document(image_id: str):
     return read(image_id)
 
 
+def image_artifacts(root, image_id):
+    yield root / 'images' / f'{image_id}.original'
+    yield root / 'images' / f'{image_id}.png'
+    yield root / 'prediction_history' / f'{image_id}.json'
+    yield root / 'prediction_history' / f'{image_id}.before.json'
+    yield root / 'annotation_reviews' / f'{image_id}.json'
+    yield root / 'annotation_reviews' / f'{image_id}.tmp'
+    yield from (root / 'corrected').glob(f'{image_id}-*.png')
+    yield from (root / 'history').glob(f'{image_id}-*.json')
+    yield root / 'annotations' / f'{image_id}.tmp'
+    yield root / 'annotations' / f'{image_id}.json'
+
+
+def finish_promotion(marker):
+    image_id = marker.stem
+    review_root = marker.parent.parent
+    committed = (ROOT / 'annotations' / f'{image_id}.json').is_file()
+    for source in image_artifacts(review_root, image_id):
+        if committed:
+            source.unlink(missing_ok=True)
+        elif source.is_file() and source.suffix != '.tmp':
+            target = ROOT / source.relative_to(review_root)
+            target.unlink(missing_ok=True)
+            target.with_suffix(target.suffix + '.promoting').unlink(missing_ok=True)
+    marker.unlink()
+
+
+@app.post('/api/images/{image_id}/promote')
+def promote_image(image_id: str):
+    with prediction_lock, lock:
+        doc = read(image_id)
+        if not doc.review_only:
+            return doc
+        if prediction_jobs.get(image_id, {}).get('state') == 'running':
+            raise HTTPException(409, 'Wait for prediction to finish before adding this image to training')
+        if detector.training_status().get('state') == 'running':
+            raise HTTPException(409, 'Wait for the current training run to finish')
+        if (not doc.review_complete or doc.coordinate_space != 'canonical' or not doc.perspective
+                or any(not point.reviewed for point in doc.annotations)):
+            raise HTTPException(409, 'Generate physical correction and complete the full image review first')
+        review_root = storage_root(doc)
+        required = [review_root / 'images' / f'{image_id}{suffix}' for suffix in ('.original', '.png')]
+        required.append(review_root / 'corrected' / doc.perspective['file'])
+        if any(not artifact.is_file() for artifact in required):
+            raise HTTPException(409, 'The review image or its corrected file is missing')
+
+        # Stage under names the trainer ignores, then publish the document last.
+        # Keep the review copy and a recovery marker until publication succeeds.
+        marker = review_root / 'annotations' / f'{image_id}.promoting'
+        try:
+            if marker.exists():
+                finish_promotion(marker)
+            transfers = [(source, ROOT / source.relative_to(review_root))
+                         for source in image_artifacts(review_root, image_id)
+                         if source.is_file() and source.suffix != '.tmp']
+            if any(target.exists() for _, target in transfers):
+                raise HTTPException(409, 'A training file already uses this image ID')
+            marker.touch(exist_ok=False)
+            staged = []
+            for source, target in transfers:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_suffix(target.suffix + '.promoting')
+                staged.append((temporary, target))
+                shutil.copyfile(source, temporary)
+            for temporary, target in staged:
+                temporary.replace(target)
+        except OSError as exc:
+            if marker.is_file():
+                try:
+                    finish_promotion(marker)
+                except OSError:
+                    logging.getLogger(__name__).exception('Could not recover promotion of %s', image_id)
+            raise HTTPException(500, 'Could not save the image in the training dataset') from exc
+
+        try:
+            finish_promotion(marker)
+        except OSError:
+            logging.getLogger(__name__).exception('Could not remove promoted review files for %s', image_id)
+        doc.review_only = False
+        return doc
+
+
 @app.delete('/api/images/{image_id}')
 def delete_image(image_id: str):
     with lock:
         read(image_id)
-        artifacts = [
-            path(image_id),
-            path(image_id).with_suffix('.tmp'),
-            ROOT / 'images' / f'{image_id}.original',
-            ROOT / 'images' / f'{image_id}.png',
-            ROOT / 'prediction_history' / f'{image_id}.json',
-            ROOT / 'prediction_history' / f'{image_id}.before.json',
-            ROOT / 'annotation_reviews' / f'{image_id}.json',
-            ROOT / 'annotation_reviews' / f'{image_id}.tmp',
-        ]
-        for folder, pattern in (
-            ('corrected', f'{image_id}-*.png'),
-            ('history', f'{image_id}-*.json'),
-        ):
-            directory = ROOT / folder
-            if directory.exists():
-                artifacts.extend(directory.glob(pattern))
-
-        for artifact in artifacts:
-            if artifact.is_file() or artifact.is_symlink():
-                artifact.unlink(missing_ok=True)
-
+        marker = ROOT / 'review' / 'annotations' / f'{image_id}.promoting'
+        if marker.is_file():
+            finish_promotion(marker)
+        for root in (ROOT / 'review', ROOT):
+            for artifact in image_artifacts(root, image_id):
+                if artifact.is_file() or artifact.is_symlink():
+                    artifact.unlink(missing_ok=True)
         return {'deleted_image_id': image_id}
 
 
 @app.get('/api/images/{image_id}/file')
 def image_file(image_id: str):
-    read(image_id)
-    return FileResponse(ROOT / 'images' / f'{image_id}.png')
+    doc = read(image_id)
+    return FileResponse(storage_root(doc) / 'images' / f'{image_id}.png')
 
 
 @app.get('/api/images/{image_id}/original')
 def original_file(image_id: str):
     doc = read(image_id)
-    return FileResponse(ROOT / 'images' / f'{image_id}.original', filename=doc.filename)
+    return FileResponse(storage_root(doc) / 'images' / f'{image_id}.original', filename=doc.filename)
 
 
 @app.put('/api/images/{image_id}/annotations')
@@ -361,6 +482,7 @@ def save(image_id: str, doc: Document):
         if doc.review_complete and any(not a.reviewed for a in doc.annotations):
             raise HTTPException(422, 'Unreviewed predictions remain')
         doc.perspective = old.perspective
+        doc.review_only = old.review_only
         validate_points(doc)
         write(doc)
         return doc
@@ -370,6 +492,7 @@ def save(image_id: str, doc: Document):
 def candidates(image_id: str, payload: Candidates):
     with lock:
         doc = read(image_id)
+        root = storage_root(doc)
         if doc.model_version is not None:
             raise HTTPException(409, 'This image already has a prediction batch')
         if doc.coordinate_space != 'canonical' or payload.perspective_file != doc.perspective['file']:
@@ -387,16 +510,16 @@ def candidates(image_id: str, payload: Candidates):
         validate_points(doc)
         from .exchange import annotation_document
         from .interchange import dump, AnnotationFile
-        with Image.open(ROOT / 'images' / f'{image_id}.original') as image:
+        with Image.open(root / 'images' / f'{image_id}.original') as image:
             filename = image_id + ('.jpg' if image.format == 'JPEG' else '.png')
         baseline = annotation_document(doc, filename)
         ids = {p.id for p in payload.annotations}
         baseline['annotations'] = [a for a in baseline['annotations'] if a['id'] in ids]
         try:
-            dump(ROOT / 'prediction_history' / f'{image_id}.json', baseline, AnnotationFile)
+            dump(root / 'prediction_history' / f'{image_id}.json', baseline, AnnotationFile)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        (ROOT / 'prediction_history' / f'{image_id}.before.json').write_text(before, encoding='utf-8')
+        (root / 'prediction_history' / f'{image_id}.before.json').write_text(before, encoding='utf-8')
         write(doc)
         return doc
 
@@ -406,39 +529,44 @@ def perspective(image_id: str, payload: Corners):
     with lock:
         doc = read(image_id)
         before = path(image_id).read_text('utf-8')
-        profile = NORMALIZATION['board_profiles'].get(payload.board_profile) if payload.board_profile else None
-        if payload.board_profile and not profile:
-            raise HTTPException(422, 'Unknown board profile')
-        width_mm = payload.physical_width_mm if payload.physical_width_mm is not None else (profile or {}).get('physical_width_mm')
-        height_mm = payload.physical_height_mm if payload.physical_height_mm is not None else (profile or {}).get('physical_height_mm')
-        if width_mm is None or height_mm is None:
-            raise HTTPException(422, 'Choose a board profile or provide physical width and height in mm')
-        try:
-            metadata = build_transform([[p.x, p.y] for p in payload.corners], doc.original_width,
-                doc.original_height, width_mm, height_mm, NORMALIZATION['pixels_per_mm'],
-                NORMALIZATION['min_source_scale_ratio'], NORMALIZATION['quality_policy'])
-            points = doc.annotations + doc.rejected_predictions
-            coordinates = [[p.x, p.y] for p in points]
-            if doc.coordinate_space == 'canonical':
-                coordinates = transform_points(coordinates, doc.perspective['inverse_homography'])
-            coordinates = transform_points(coordinates, metadata['homography'])
-            for point, (x, y) in zip(points, coordinates):
-                point.x, point.y = x, y
-            doc.coordinate_space = 'canonical'
-            doc.perspective = metadata
-            validate_points(doc)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        with Image.open(ROOT / 'images' / f'{image_id}.png') as image:
-            corrected = normalize_image(image, metadata)
-        name = f'{image_id}-{uuid.uuid4()}.png'
-        corrected.save(ROOT / 'corrected' / name)
-        doc.perspective.update(file=name, board_profile=payload.board_profile)
-        archive = ROOT / 'history'
+        correct_document(doc, payload)
+        archive = storage_root(doc) / 'history'
         archive.mkdir(exist_ok=True)
         (archive / f'{image_id}-{uuid.uuid4()}.json').write_text(before, encoding='utf-8')
         write(doc)
         return doc
+
+
+def correct_document(doc, payload):
+    profile = NORMALIZATION['board_profiles'].get(payload.board_profile) if payload.board_profile else None
+    if payload.board_profile and not profile:
+        raise HTTPException(422, 'Unknown board profile')
+    width_mm = payload.physical_width_mm if payload.physical_width_mm is not None else (profile or {}).get('physical_width_mm')
+    height_mm = payload.physical_height_mm if payload.physical_height_mm is not None else (profile or {}).get('physical_height_mm')
+    if width_mm is None or height_mm is None:
+        raise HTTPException(422, 'Choose a board profile or provide physical width and height in mm')
+    try:
+        metadata = build_transform([[p.x, p.y] for p in payload.corners], doc.original_width,
+            doc.original_height, width_mm, height_mm, NORMALIZATION['pixels_per_mm'],
+            NORMALIZATION['min_source_scale_ratio'], NORMALIZATION['quality_policy'])
+        points = doc.annotations + doc.rejected_predictions
+        coordinates = [[p.x, p.y] for p in points]
+        if doc.coordinate_space == 'canonical':
+            coordinates = transform_points(coordinates, doc.perspective['inverse_homography'])
+        coordinates = transform_points(coordinates, metadata['homography'])
+        for point, (x, y) in zip(points, coordinates):
+            point.x, point.y = x, y
+        doc.coordinate_space = 'canonical'
+        doc.perspective = metadata
+        validate_points(doc)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    root = storage_root(doc)
+    with Image.open(root / 'images' / f'{doc.image_id}.png') as image:
+        corrected = normalize_image(image, metadata)
+    name = f'{doc.image_id}-{uuid.uuid4()}.png'
+    corrected.save(root / 'corrected' / name)
+    doc.perspective.update(file=name, board_profile=payload.board_profile)
 
 
 @app.get('/api/images/{image_id}/corrected')
@@ -446,12 +574,14 @@ def corrected_file(image_id: str):
     doc = read(image_id)
     if not doc.perspective:
         raise HTTPException(404, 'No corrected image')
-    return FileResponse(ROOT / 'corrected' / doc.perspective['file'])
+    return FileResponse(storage_root(doc) / 'corrected' / doc.perspective['file'])
 
 
 @app.get('/api/images/{image_id}/export')
 def export(image_id: str):
     doc = read(image_id)
+    if doc.review_only:
+        raise HTTPException(409, 'Add this reviewed image to training before ground-truth export')
     if doc.coordinate_space != 'canonical':
         raise HTTPException(409, 'Normalize physical region before training export')
     if any(not p.reviewed for p in doc.annotations):
@@ -478,11 +608,10 @@ def training_status():
 @app.post('/api/models/train')
 def train():
     with lock:
-        documents = [Document.model_validate_json(p.read_text('utf-8'))
-                     for p in (ROOT / 'annotations').glob('*.json')]
-        if not documents:
+        documents_to_train = training_documents()
+        if not documents_to_train:
             raise HTTPException(409, 'Add and review at least one training image first')
-        incomplete = [doc.filename for doc in documents if not doc.review_complete]
+        incomplete = [doc.filename for doc in documents_to_train if not doc.review_complete]
         if incomplete:
             examples = ', '.join(incomplete[:3])
             suffix = f' and {len(incomplete) - 3} more' if len(incomplete) > 3 else ''
@@ -490,7 +619,7 @@ def train():
                 409,
                 f'Mark every image review complete before training. Incomplete: {examples}{suffix}',
             )
-        unnormalized = [doc.filename for doc in documents if doc.coordinate_space != 'canonical']
+        unnormalized = [doc.filename for doc in documents_to_train if doc.coordinate_space != 'canonical']
         if unnormalized:
             examples = ', '.join(unnormalized[:3])
             suffix = f' and {len(unnormalized) - 3} more' if len(unnormalized) > 3 else ''
@@ -498,14 +627,14 @@ def train():
                 409,
                 f'Generate physical perspective correction for every image before training. Missing: {examples}{suffix}',
             )
-        if any(not point.reviewed for doc in documents for point in doc.annotations):
+        if any(not point.reviewed for doc in documents_to_train for point in doc.annotations):
             raise HTTPException(409, 'Review every retained annotation before training')
-    try:
-        return detector.start_training(ROOT)
-    except TrainingAlreadyRunning as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except DetectorUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
+        try:
+            return detector.start_training(ROOT)
+        except TrainingAlreadyRunning as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except DetectorUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
 
 
 @app.post('/api/images/{image_id}/predict')
@@ -516,7 +645,7 @@ def predict(image_id: str, payload: PredictionRequest):
             raise HTTPException(409, 'Generate physical perspective correction before requesting predictions')
         if doc.model_version is not None:
             raise HTTPException(409, 'This image already has a prediction batch')
-        image_path = ROOT / 'images' / f'{image_id}.png'
+        image_path = storage_root(doc) / 'images' / f'{image_id}.png'
         perspective = dict(doc.perspective)
         perspective_file = perspective.get('file')
 
@@ -533,6 +662,8 @@ def predict(image_id: str, payload: PredictionRequest):
     # the user corrected the image or another request imported a batch meanwhile.
     with lock:
         current = read(image_id)
+        if current.review_only != doc.review_only:
+            raise HTTPException(409, 'Image moved into training during prediction')
         if current.model_version is not None:
             raise HTTPException(409, 'This image already has a prediction batch')
         if (current.coordinate_space != 'canonical' or not current.perspective
@@ -598,12 +729,13 @@ def start_prediction(image_id: str, payload: PredictionJobRequest):
 
 
 # Linked directories are deliberately local filesystem operations, like the existing data store.
-from pydantic import BaseModel, Field
-from typing import Literal
-from .exchange import export_bundle, import_predictions, statistics
+from .exchange import export_bundle, import_predictions, review_bundle_manifest, review_bundle_image, statistics
 
-class ExchangeRequest(BaseModel):
+class DirectoryRequest(BaseModel):
     directory: str
+
+
+class ExchangeRequest(DirectoryRequest):
     dataset_version: str = Field(default="1", min_length=1)
     purpose: Literal["ground_truth", "unreviewed"] = "ground_truth"
     image_ids: list[str] | None = None
@@ -612,19 +744,50 @@ class ExchangeRequest(BaseModel):
 def exchange_export(payload: ExchangeRequest):
     with lock:
         try:
-            ids = payload.image_ids if payload.image_ids is not None else [p.stem for p in (ROOT/'annotations').glob('*.json')]
-            return export_bundle(ROOT, [read(i) for i in ids], payload.directory, payload.dataset_version, payload.purpose)
+            if payload.image_ids is not None:
+                selected = [read(image_id) for image_id in payload.image_ids]
+            else:
+                selected = training_documents() if payload.purpose == 'ground_truth' else documents()
+            return export_bundle(ROOT, selected, payload.directory, payload.dataset_version, payload.purpose, storage_root)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
 @app.post('/api/exchange/import')
-def exchange_import(payload: ExchangeRequest):
+def exchange_import(payload: DirectoryRequest):
     with lock:
         try:
-            return import_predictions(ROOT, payload.directory, read, write, validate_points)
+            return import_predictions(payload.directory, read, write, validate_points, storage_root)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
+
+@app.post('/api/exchange/import-review')
+def exchange_import_review(payload: DirectoryRequest):
+    try:
+        directory, manifest = review_bundle_manifest(payload.directory)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    imported, skipped, errors = [], 0, []
+    with lock:
+        for entry in manifest.images:
+            try:
+                image_id = str(uuid.UUID(entry.id))
+                if path(image_id).is_file():
+                    skipped += 1
+                    continue
+                source, info, corners = review_bundle_image(directory, entry)
+                with source.open('rb') as stream:
+                    store_image(stream, info.filename, image_id, review_only=True,
+                                expected_size=(info.width, info.height), corners=corners)
+                imported.append(image_id)
+            except (HTTPException, ValueError, OSError) as exc:
+                message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                errors.append(f'{entry.filename}: {message}')
+    return {'imported_image_ids': imported, 'skipped': skipped, 'errors': errors}
+
 @app.get('/api/images/{image_id}/review-statistics')
 def review_statistics(image_id: str):
-    return statistics(ROOT, read(image_id))
+    with lock:
+        doc = read(image_id)
+        return statistics(storage_root(doc), doc)

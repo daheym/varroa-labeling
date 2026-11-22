@@ -5,8 +5,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from PIL import Image, ImageOps
-from .interchange import AnnotationFile, Manifest, ReviewFile, validate, dump, load_bundle
-from .models import Annotation
+from .interchange import AnnotationFile, ImageInfo, Manifest, ReviewFile, validate, dump, load_bundle
+from .models import Annotation, Corners
 from .perspective import transform_points
 
 def original_annotations(doc):
@@ -46,7 +46,42 @@ def statistics(root, doc):
         "manually_added":sum(a.source == "human" and a.reviewed and a.id not in existing_humans for a in doc.annotations),
         "final_reviewed_mite_count":sum(a.reviewed for a in doc.annotations)}
 
-def export_bundle(root, documents, output, dataset_version, purpose="ground_truth"):
+def review_bundle_manifest(directory):
+    root = Path(directory).resolve()
+    manifest = validate(json.loads((root / "manifest.json").read_text("utf-8")), Manifest)
+    if manifest.purpose != "unreviewed":
+        raise ValueError("Expected an unreviewed image bundle")
+    return root, manifest
+
+
+def review_bundle_image(root, entry):
+    source = (root / "images" / entry.filename).resolve()
+    sidecar = (root / "annotations" / entry.annotation_file).resolve()
+    if not source.is_relative_to(root) or not sidecar.is_relative_to(root):
+        raise ValueError("Bundle path escapes the review folder")
+    payload = json.loads(sidecar.read_text("utf-8"))
+    if not isinstance(payload, dict) or payload.get("schema_version") != "1.0":
+        raise ValueError("Expected a version 1 annotation file")
+    info = ImageInfo.model_validate(payload.get("image"))
+    if (info.id, info.filename) != (entry.id, entry.filename):
+        raise ValueError("Manifest and annotation image identity differ")
+    # Donations store the previous model's boxes in canonical pixels. Keep those
+    # in the source bundle and use only the board geometry for a fresh review.
+    metadata = payload.get("perspective")
+    corners = None
+    if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise ValueError("Invalid perspective metadata")
+        points = metadata.get("source_points", metadata.get("source_corners"))
+        if not isinstance(points, list) or any(not isinstance(point, list) or len(point) != 2 for point in points):
+            raise ValueError("Expected four source board corners")
+        corners = Corners(corners=[dict(x=x, y=y) for x, y in points],
+                          physical_width_mm=metadata.get("physical_width_mm"),
+                          physical_height_mm=metadata.get("physical_height_mm"))
+    return source, info, corners
+
+
+def export_bundle(root, documents, output, dataset_version, purpose, storage_root):
     output = Path(output).resolve()
     root = Path(root).resolve()
     if output.exists() or output.is_relative_to(root) or root.is_relative_to(output):
@@ -56,9 +91,11 @@ def export_bundle(root, documents, output, dataset_version, purpose="ground_trut
     prepared = []
     annotation_ids = set()
     for doc in documents:
+        if purpose == "ground_truth" and doc.review_only:
+            raise ValueError("Add review-only images to training before ground-truth export")
         if purpose == "ground_truth" and (not doc.review_complete or any(not a.reviewed for a in doc.annotations)):
             raise ValueError("Finish image review before ground-truth export (including empty images)")
-        source = root / "images" / (doc.image_id + ".original")
+        source = storage_root(doc) / "images" / (doc.image_id + ".original")
         with Image.open(source) as im:
             if im.format not in ("JPEG", "PNG"):
                 raise ValueError("Only original JPEG/PNG images are supported")
@@ -84,12 +121,12 @@ def export_bundle(root, documents, output, dataset_version, purpose="ground_trut
         shutil.copyfile(source, output/"images"/filename)
         dump(output/"annotations"/(doc.image_id+".json"), payload, AnnotationFile)
         if doc.review_complete:
-            dump(output/"reviews"/(doc.image_id+".json"), statistics(root,doc), ReviewFile)
+            dump(output/"reviews"/(doc.image_id+".json"), statistics(storage_root(doc),doc), ReviewFile)
     dump(output/"manifest.json", manifest, Manifest)
     load_bundle(output, training=purpose == "ground_truth")
     return manifest
 
-def import_predictions(root, directory, read, write, validate_points):
+def import_predictions(directory, read, write, validate_points, storage_root):
     manifest, docs = load_bundle(directory, images=False)
     if manifest.purpose != "predictions":
         raise ValueError("Expected a predictions manifest")
@@ -98,7 +135,7 @@ def import_predictions(root, directory, read, write, validate_points):
         doc = read(incoming.image.id)
         if (doc.original_width,doc.original_height) != (incoming.image.width,incoming.image.height):
             raise ValueError("Prediction dimensions differ from original image")
-        with Image.open(root/"images"/(doc.image_id+".original")) as im:
+        with Image.open(storage_root(doc)/"images"/(doc.image_id+".original")) as im:
             expected = doc.image_id + (".jpg" if im.format == "JPEG" else ".png")
         if incoming.image.filename != expected:
             raise ValueError("Prediction filename differs from exported image")
@@ -117,6 +154,7 @@ def import_predictions(root, directory, read, write, validate_points):
         prepared.append((doc,incoming,before))
     # Validate every member before mutating any document.
     for doc,incoming,before in prepared:
+        root = storage_root(doc)
         dump(root/"prediction_history"/(doc.image_id+".json"),incoming.model_dump(by_alias=True),AnnotationFile)
         (root/"prediction_history"/(doc.image_id+".before.json")).write_text(before,encoding="utf-8")
         write(doc)

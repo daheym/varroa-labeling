@@ -107,10 +107,11 @@ def test_prediction_job_requires_correction_and_valid_request_id(client):
     assert client.post(base, json={'model_id': 'test', 'request_id': 'invalid'}).status_code == 422
 
 
-def upload(client, corrected=True):
+def upload(client, corrected=True, purpose=None):
     data = io.BytesIO()
     Image.new('RGB', (120, 80), 'white').save(data, format='PNG')
-    r = client.post('/api/images', files={'file': ('sample.png', data.getvalue(), 'image/png')})
+    form = {'purpose': purpose} if purpose else None
+    r = client.post('/api/images', data=form, files={'file': ('sample.png', data.getvalue(), 'image/png')})
     assert r.status_code == 200
     doc = r.json()
     assert client.get(f"/api/images/{doc['image_id']}/original").content == data.getvalue()
@@ -191,6 +192,85 @@ def test_start_training_requires_complete_normalized_dataset(client, monkeypatch
     response = client.post('/api/models/train')
     assert response.status_code == 200
     assert response.json()['state'] == 'running'
+
+
+def test_review_upload_runs_prediction_and_only_trains_after_promotion(client, monkeypatch, tmp_path):
+    from backend.app.models import Annotation, Candidates
+
+    review = upload(client, purpose='review')
+    image_id = review['image_id']
+    base = f'/api/images/{image_id}'
+    training = upload(client)
+    training['review_complete'] = True
+    assert client.put(f"/api/images/{training['image_id']}/annotations", json=training).status_code == 200
+    launched_with = []
+
+    class FakeDetector(UnconfiguredDetector):
+        def predict(self, image_path, *, perspective, model_id):
+            assert image_path == main.ROOT / 'review' / 'images' / f'{image_id}.png'
+            return Candidates(model_version='test', coordinate_space='canonical',
+                              perspective_file=perspective['file'], annotations=[
+                                  Annotation(id='mite-1', x=10, y=20, source='model', confidence=.9)])
+
+        def start_training(self, root):
+            launched_with.append({p.stem for p in (root / 'images').glob('*.png')})
+            return {'state': 'running'}
+
+    monkeypatch.setattr(main, 'detector', FakeDetector())
+    assert review['review_only'] is True
+    assert client.get(base + '/file').status_code == 200
+    assert client.get(base + '/corrected').status_code == 200
+    assert client.post(base + '/promote').status_code == 409
+    assert client.post('/api/models/train').status_code == 200
+    assert launched_with[-1] == {training['image_id']}
+
+    started = client.post(base + '/prediction', json={'model_id': 'test', 'request_id': str(uuid.uuid4())})
+    assert started.status_code == 202
+    assert wait_prediction(client, image_id)['state'] == 'succeeded'
+    review = client.get(base).json()
+    assert review['annotations'][0]['reviewed'] is False
+    review['annotations'][0]['reviewed'] = True
+    review.update(review_only=False, review_complete=True)
+    reviewed = client.put(base + '/annotations', json=review)
+    assert reviewed.status_code == 200 and reviewed.json()['review_only'] is True
+    assert client.get(base + '/export').status_code == 409
+    assert client.post('/api/exchange/export', json={
+        'directory': str(tmp_path.parent / f'blocked-{image_id}'), 'image_ids': [image_id],
+    }).status_code == 422
+    assert client.post('/api/models/train').status_code == 200
+    assert launched_with[-1] == {training['image_id']}
+
+    original = client.get(base + '/original').content
+    result = client.post(base + '/promote')
+    assert result.status_code == 200, result.text
+    assert result.json() == review
+    assert client.post(base + '/promote').json() == review
+    assert client.get(base + '/original').content == original
+    assert client.get(base + '/corrected').status_code == 200
+    assert client.get(base + '/review-statistics').json()['accepted_unchanged'] == 1
+    assert not list((main.ROOT / 'review').rglob(f'{image_id}*'))
+    assert 'review_only' not in json.loads(main.path(image_id).read_text('utf-8'))
+    assert client.post('/api/models/train').status_code == 200
+    assert launched_with[-1] == {training['image_id'], image_id}
+
+
+def test_restart_recovers_interrupted_promotion(client):
+    review = upload(client, purpose='review')
+    image_id = review['image_id']
+    review_root = main.ROOT / 'review'
+    marker = review_root / 'annotations' / f'{image_id}.promoting'
+    marker.touch()
+    raster = main.ROOT / 'images' / f'{image_id}.png'
+    raster.write_bytes((review_root / 'images' / raster.name).read_bytes())
+    original_stage = raster.with_suffix('.original.promoting')
+    original_stage.write_bytes(b'partial staging write')
+
+    with TestClient(main.app) as restarted:
+        assert restarted.get(f'/api/images/{image_id}').json() == review
+        assert restarted.get(f'/api/images/{image_id}/file').status_code == 200
+    assert not raster.exists()
+    assert not original_stage.exists()
+    assert not marker.exists()
 
 
 def test_predict_uses_selected_model_and_persists_candidates(client, monkeypatch):
@@ -369,7 +449,9 @@ def test_reset_all_requires_confirmation_and_persists(client):
         assert doc['model_version'] is None
         assert all(v == 0 for v in doc['effort'].values())
         assert client.get(f"/api/images/{doc['image_id']}/file").status_code == 200
-        assert json.loads(main.path(doc['image_id']).read_text()) == doc
+        assert json.loads(main.path(doc['image_id']).read_text()) == {
+            key: value for key, value in doc.items() if key != 'review_only'
+        }
 
 
 def test_delete_image_removes_its_dataset_files_and_history(client):

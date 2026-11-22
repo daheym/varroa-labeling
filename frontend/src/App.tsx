@@ -27,6 +27,8 @@ export default function App() {
   function toggleTiles() { setTilesVisible(visible => !visible); }
   const [focusTarget, setFocusTarget] = useState<SourceFocus | null>(null);
   const editable = corrected || doc?.coordinate_space === "original";
+  const [uploadPurpose, setUploadPurpose] = useState<"review" | "training">("review");
+  const [reviewBundleDirectory, setReviewBundleDirectory] = useState("");
   const [exchangeDirectory, setExchangeDirectory] = useState("");
   const [exchangeVersion, setExchangeVersion] = useState("2026-09-12-001");
   const [reviewStats, setReviewStats] = useState<Record<string, number | string> | null>(null);
@@ -197,9 +199,10 @@ export default function App() {
     setCorrected(d.coordinate_space === "canonical");
     setPerspective(false);
     setReviewStats(null);
+    if (d.review_only) setMode("review");
     setActiveWorkflowStep(
       d.review_complete
-        ? "exchange"
+        ? d.review_only ? "finish" : "exchange"
         : d.coordinate_space === "canonical"
           ? "annotate"
           : "prepare",
@@ -300,6 +303,33 @@ export default function App() {
   }
   async function refreshTrainingStatus() {
     setTrainingStatus(await api<TrainingStatus>("/api/models/train"));
+  }
+  async function importReviewBundle() {
+    await run(async () => {
+      await flush();
+      const result = await api<{ imported_image_ids: string[]; skipped: number; errors: string[] }>(
+        "/api/exchange/import-review",
+        json({ directory: reviewBundleDirectory.trim() }),
+      );
+      setList(await api<Doc[]>("/api/images"));
+      const first = result.imported_image_ids[0];
+      if (first) await load(first);
+      setStatus(`Imported ${result.imported_image_ids.length} for review. Already in the workspace: ${result.skipped}.`);
+      if (result.errors.length) setError(result.errors.join("\n"));
+    });
+  }
+
+  async function promoteImage(imageId: string) {
+    await run(async () => {
+      await flush();
+      const updated = await api<Doc>(`/api/images/${imageId}/promote`, { method: "POST" });
+      show(updated);
+      setList(items => items.map(item => item.image_id === imageId ? updated : item));
+      past.current = [];
+      future.current = [];
+      setActiveWorkflowStep("exchange");
+      setStatus("Image added to training");
+    });
   }
   async function deleteCurrentImage() {
     const image = current.current;
@@ -429,6 +459,8 @@ export default function App() {
   }, [status]);
   const selectedAnnotation = doc?.annotations.find((a) => a.id === selected);
   const model = doc?.annotations.filter((a) => a.source === "model") || [];
+  const trainingImages = list.filter(image => !image.review_only);
+  const reviewImages = list.filter(image => image.review_only);
   return (
     <main>
       <header>
@@ -493,10 +525,21 @@ export default function App() {
               <span className="step-number">1</span>
               <span className="step-title">Choose image</span>
               <span className="step-status">
-                {doc ? "Selected" : "Start here"}
+                {doc ? doc.review_only ? "Review only" : "Training set" : "Start here"}
               </span>
             </summary>
             <div className="workflow-content">
+              <label>
+                Upload destination
+                <select
+                  disabled={busy}
+                  value={uploadPurpose}
+                  onChange={(e) => setUploadPurpose(e.currentTarget.value === "training" ? "training" : "review")}
+                >
+                  <option value="review">Review only</option>
+                  <option value="training">Training set</option>
+                </select>
+              </label>
               <label>
                 Upload JPEG / PNG
                 <input
@@ -510,6 +553,7 @@ export default function App() {
                       await flush();
                       const form = new FormData();
                       form.append("file", f);
+                      form.append("purpose", uploadPurpose);
                       const d = await api<Doc>("/api/images", {
                         method: "POST",
                         body: form,
@@ -531,13 +575,37 @@ export default function App() {
                   <option value="" disabled>
                     Select an image
                   </option>
-                  {list.map((d) => (
-                    <option key={d.image_id} value={d.image_id}>
-                      {d.filename}
-                    </option>
-                  ))}
+                  {reviewImages.length > 0 && (
+                    <optgroup label="Review only">
+                      {reviewImages.map(image => (
+                        <option key={image.image_id} value={image.image_id}>{image.filename}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {trainingImages.length > 0 && (
+                    <optgroup label="Training set">
+                      {trainingImages.map(image => (
+                        <option key={image.image_id} value={image.image_id}>{image.filename}</option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </label>
+              <details className="tool-section">
+                <summary>Import donated images</summary>
+                <label>
+                  Downloaded batch folder
+                  <input
+                    disabled={busy}
+                    value={reviewBundleDirectory}
+                    onChange={(e) => setReviewBundleDirectory(e.currentTarget.value)}
+                  />
+                </label>
+                <button disabled={busy || !reviewBundleDirectory.trim()} onClick={() => void importReviewBundle()}>
+                  Import for review
+                </button>
+                <p>Enter the local batch folder containing the donation manifest.</p>
+              </details>
             </div>
           </details>
           {doc && (
@@ -1006,7 +1074,7 @@ export default function App() {
                       void run(async () => {
                         commit({ ...doc, review_complete: true });
                         await flush();
-                        setActiveWorkflowStep("exchange");
+                        setActiveWorkflowStep(doc.review_only ? "finish" : "exchange");
                         setReviewStats(
                           await api<Record<string, number | string>>(
                             `/api/images/${doc.image_id}/review-statistics`,
@@ -1021,6 +1089,18 @@ export default function App() {
                     Check the whole image before finishing. Empty images can be
                     marked complete and are valid negatives for training.
                   </p>
+                  {doc.review_only && (
+                    <>
+                      <button
+                        disabled={busy || !doc.review_complete || doc.coordinate_space !== "canonical" ||
+                          doc.annotations.some(annotation => !annotation.reviewed) || trainingStatus?.state === "running"}
+                        onClick={() => void promoteImage(doc.image_id)}
+                      >
+                        Add to training set
+                      </button>
+                      <p>Generate physical correction and complete the full image review to add this image to training.</p>
+                    </>
+                  )}
                   {reviewStats && (
                     <details open>
                       <summary>Review statistics</summary>
@@ -1089,7 +1169,7 @@ export default function App() {
                         dataset_version: exchangeVersion,
                         purpose: "ground_truth",
                         image_ids: documents
-                          .filter((image) => image.review_complete)
+                          .filter((image) => image.review_complete && !image.review_only)
                           .map((image) => image.image_id),
                       }),
                     );
@@ -1100,8 +1180,7 @@ export default function App() {
                 Export reviewed images for training
               </button>
               <p>
-                Includes images marked complete after review, including empty
-                images. These labels form the reviewed training set.
+                Includes completed images from the training set, including empty images.
               </p>
               <button
                 disabled={busy || !exchangeDirectory}
@@ -1183,21 +1262,21 @@ export default function App() {
             <div className="workflow-content">
               <p>
                 Starts the production training workflow in the sibling
-                varroa-training repository. All images must have physical
+                varroa-training repository. All training images must have physical
                 correction and be marked complete; empty completed images are
                 included as negatives.
               </p>
               <button
                 disabled={
                   busy ||
-                  list.length === 0 ||
+                  trainingImages.length === 0 ||
                   trainingStatus?.state === "running" ||
                   trainingStatus?.state === "unavailable"
                 }
                 onClick={() => {
                   if (
                     !window.confirm(
-                      `Start production training with all ${list.length} dataset images? Training runs in the background and may take a while.`,
+                      `Start production training with ${trainingImages.length} training images? Training runs in the background and may take a while.`,
                     )
                   )
                     return;

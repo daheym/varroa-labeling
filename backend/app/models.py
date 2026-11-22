@@ -32,6 +32,7 @@ class Effort(BaseModel):
 class Document(BaseModel):
     model_config = ConfigDict(extra='forbid')
     schema_version: Literal['1.0'] = '1.0'
+    review_only: bool = False
     review_complete: bool = False
     image_id: str
     filename: str

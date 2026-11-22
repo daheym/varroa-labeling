@@ -24,6 +24,7 @@ export type Annotation = Point & {
 };
 export type Doc = {
   schema_version: "1.0";
+  review_only?: boolean;
   review_complete: boolean;
   image_id: string;
   filename: string;

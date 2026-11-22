@@ -1,6 +1,7 @@
 import io
 import json
 import copy
+from uuid import uuid4
 import pytest
 from PIL import Image
 from fastapi.testclient import TestClient
@@ -99,6 +100,60 @@ def test_empty_image_requires_explicit_review(client,tmp_path):
     assert client.put(f"/api/images/{doc['image_id']}/annotations",json=doc).status_code==200
     assert export(client,doc,tmp_path/"yes","ground_truth").status_code==200
     assert load_bundle(tmp_path/"yes",training=True)[1][0].annotations==[]
+
+
+def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_path):
+    image_id = str(uuid4())
+    filename = f"{image_id}.png"
+    bundle = tmp_path / "training-export"
+    (bundle / "images").mkdir(parents=True)
+    image = bundle / "images" / filename
+    Image.new("RGB", (120, 80), "white").save(image)
+    manifest = {
+        "schema_version": "1.0", "dataset_version": "training-export",
+        "created_at": "2026-11-22T12:00:00Z", "purpose": "unreviewed",
+        "reviewed_image_ids": [],
+        "images": [{"id": image_id, "filename": filename, "annotation_file": f"{image_id}.json"}],
+    }
+    dump(bundle / "manifest.json", manifest, Manifest)
+    sidecar = bundle / "annotations" / f"{image_id}.json"
+    sidecar.parent.mkdir()
+    sidecar.write_text(json.dumps({
+        "schema_version": "1.0",
+        "image": {"id": image_id, "filename": filename, "width": 120, "height": 80},
+        "perspective": {"source_points": [[0, 0], [119, 0], [119, 79], [0, 79]],
+                        "physical_width_mm": 30, "physical_height_mm": 20},
+        # The downloader stores centers in canonical coordinates, which can
+        # extend beyond the source raster's dimensions.
+        "annotations": [{"id": "old-model-point", "x": 150, "y": 100, "reviewed": True}],
+    }), encoding="utf-8")
+
+    payload = {"directory": str(bundle)}
+    response = client.post("/api/exchange/import-review", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"imported_image_ids": [image_id], "skipped": 0, "errors": []}
+    base = f"/api/images/{image_id}"
+    doc = client.get(base).json()
+    assert doc["review_only"] and not doc["review_complete"]
+    assert doc["coordinate_space"] == "canonical"
+    assert doc["annotations"] == [] and doc["model_version"] is None
+    assert client.get(base + "/original").content == image.read_bytes()
+    assert client.get(base + "/corrected").status_code == 200
+    assert not list((main.ROOT / "images").iterdir())
+    assert not list((main.ROOT / "annotations").iterdir())
+    assert client.post("/api/models/train").status_code == 409
+    assert client.post("/api/exchange/import-review", json=payload).json() == {
+        "imported_image_ids": [], "skipped": 1, "errors": [],
+    }
+
+    prediction_input = tmp_path / "prediction-input"
+    assert export(client, doc, prediction_input).status_code == 200
+    doc, _ = predictions(client, doc, tmp_path)
+    assert doc["review_only"] and not doc["review_complete"]
+    assert len(doc["annotations"]) == 3
+    assert (main.ROOT / "review" / "prediction_history" / f"{image_id}.json").is_file()
+    with pytest.raises(ValueError, match="explicitly reviewed ground_truth"):
+        load_bundle(bundle, training=True)
 
 
 def test_exif_original_bytes_and_coordinates(client,tmp_path):

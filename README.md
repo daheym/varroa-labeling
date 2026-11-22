@@ -34,12 +34,30 @@ For the exact tested Python dependencies use `backend/requirements-lock.txt`; th
 
 ## Workflow
 
-1. **Choose an image.** Upload a JPEG/PNG or select a previously uploaded image.
+1. **Choose an image.** Upload a JPEG/PNG or select a saved image. The browser defaults uploads to **Review only**. Choose **Training set** for an image you intend to prepare and label for the next training run.
 2. **Prepare the image.** To normalize the board, use **Original** view, select a profile or enter its physical width and height in mm, then place corners in top-left, top-right, bottom-right, bottom-left order. Drag corners to refine them. Generate the corrected image to map existing points to the configured pixels/mm scale. Physical correction is required for model predictions; manual labels can remain in original pixels. Review any source-resolution warning.
 3. **Annotate and review.** In Manual mode, click the image to add a reviewed human annotation. In Model review mode, request predictions from a compatible trained model or import a prediction directory through Dataset exchange. Blue dashed markers are unreviewed predictions; green markers are human or reviewed predictions. Accept a prediction, drag it to correct its position, delete it to reject it, or click the image to add a missed mite.
-4. **Finish image review.** Check the whole image before marking it complete. Empty images can also be marked complete and are valid negatives for training.
+4. **Finish image review.** Check the whole image before marking it complete, including areas where the model found nothing. For a review-only image, choose **Add to training set** after physical correction and full review to include it in training. Empty, fully reviewed images can be used as negatives.
 5. **Exchange the dataset.** Enter a folder path on the API server. Exports use a new folder outside app data and the specified dataset version; imports read an existing predictions folder and ignore the export version. Export reviewed images for training, export eligible images for external model prediction, or import model predictions for review.
-6. **Train the model.** After every dataset image has physical correction and is marked complete, click **Start training**. The sibling training repository validates the live dataset, prepares fresh tiles, and runs production training in the background. The sidebar reports completion or failure and exposes the training log.
+6. **Train the model.** After every image in the training set has physical correction and is marked complete, click **Start training**. The sibling training repository validates the live dataset, prepares fresh tiles, and runs production training in the background. The sidebar reports completion or failure and exposes the training log.
+
+### Review donated images
+
+Run `scripts/export-varroa-training-images.ps1` in the sibling `imker-app`
+repository to download donations. It stages an unreviewed batch under
+`../varroa-training/incoming/review` by default. In this app, open **Choose image
+→ Import donated images** and enter the specific `training-export-…` folder
+containing `manifest.json`. Imported donations appear under **Review only**.
+The app uses the donated board corners and dimensions to generate the corrected
+view at the local model scale. Request predictions in **Model review mode** to
+evaluate the selected model. The download retains the earlier detection results
+and provenance in its sidecar files. Re-importing a batch skips image IDs
+already in the workspace.
+
+Review-only images and their edits are saved under `data/review/`, including
+after a restart. They can be exported for inference. Production training and
+ground-truth export use the training set. **Add to training set** transfers the
+image, perspective, reviewed annotations, and prediction history into that set.
 
 Mouse wheel zooms around the pointer. Hold Space while dragging to pan. Fit image resets the view. Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z redoes. History retains 100 edits within the current image session. JSON autosaves 600 ms after the last annotation change. Requests are serialized. Save now retries failed saves. Image switching, prediction requests, correction, and dataset exchange wait for saves; failed saves block these operations. Closing with unsaved work prompts the browser's standard warning. Ground-truth export requires every included image to be marked complete and every retained annotation to be reviewed.
 
@@ -173,6 +191,7 @@ frontend/src/         canvas, workspace, coordinate functions and tests
 data/images/          byte-identical .original uploads + full-resolution oriented PNGs
 data/corrected/       separate perspective-corrected PNGs
 data/annotations/     one atomically replaced JSON document per image
+data/review/          separately stored review-only images, corrections, and annotations
 ```
 
 Uploads are never resized. EXIF orientation is applied to a full-resolution display PNG; original width/height and source corners refer to that oriented raster; canonical annotation dimensions are stored in perspective metadata. The exact source bytes are retained separately and downloadable at `/api/images/{id}/original`. This explicitly avoids browser/OpenCV EXIF interpretation differences. Supported uploads are capped at 200 MB; Pillow's decompression-bomb protection also applies. Large decoded images require substantial browser/backend RAM; no thumbnails replace the annotation raster.
@@ -199,7 +218,13 @@ By default the sibling repository is resolved as `../varroa-training`, and infer
 
 Prediction requests start a background job with `POST /api/images/{id}/prediction` (`model_id` and a UUID `request_id`), then poll `GET /api/images/{id}/prediction`. The canvas shows an activity bar, elapsed time, and completion or error details. The bar indicates activity; it does not estimate a completion percentage. Transient start failures (including an unstructured HTTP 400) are retried once with the same request ID, so a lost response cannot launch duplicate inference. Selecting an image with an active job resumes status checks. Jobs are held in memory and require one backend worker; restarting the API loses active job status. The original synchronous `/predict` API remains available. Restart the API after updating to enable the new job endpoints.
 
-**Start training** invokes `scripts/train-production.ps1` in the sibling repository, using its standard 50-epoch maximum and 10-epoch early-stopping patience. PowerShell (`powershell.exe` or `pwsh`) and the training repository's configured `.venv` are required. The action uses every image in the live labeling dataset and therefore refuses to start until every image is physically normalized, fully reviewed, and marked complete. Only one training process can be started through the labeling API at a time. `POST /api/models/train` starts the background job and `GET /api/models/train` returns its current status and recent log output.
+**Start training** invokes `scripts/train-production.ps1` in the sibling repository, using its standard 50-epoch maximum and 10-epoch early-stopping patience. PowerShell (`powershell.exe` or `pwsh`) and the training repository's configured `.venv` are required. The action starts once every training-set image is physically normalized, fully reviewed, and marked complete. Only one training process can be started through the labeling API at a time. `POST /api/models/train` starts the background job and `GET /api/models/train` returns its current status and recent log output.
+
+API clients can send the multipart field `purpose=review` on `POST /api/images`
+to save an upload for inspection. The API default is `training` for existing
+clients. Use `POST /api/exchange/import-review` with a local batch `directory`
+to add donations to the review queue, or `POST /api/images/{id}/promote` to
+transfer a physically corrected, fully reviewed image into the training set.
 
 API documentation: http://127.0.0.1:8000/docs. Override storage with the `VARROA_DATA_DIR` environment variable. Back up the data directory to preserve images and work. Perspective operations and imports clear frontend undo history; they are separate persisted operations.
 

@@ -101,6 +101,57 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe("Review-only images", () => {
+  it("uploads for review by default and moves the image to the training group only after promotion", async () => {
+    await click("Annotate");
+    expect(control("Upload destination").value).toBe("review");
+    const review: Doc = {
+      ...source,
+      image_id: "review-1",
+      filename: "inspection.png",
+      review_only: true,
+      coordinate_space: "canonical",
+      perspective: { width: 1000, height: 1000, homography: [], file: "corrected.png" },
+    };
+    const promotions: string[] = [];
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((url, init) => {
+      const jsonResponse = (data: unknown) => Promise.resolve(new Response(JSON.stringify(data)));
+      const path = String(url);
+      if (path === "/api/images" && init?.method === "POST") {
+        expect((init.body as FormData).get("purpose")).toBe("review");
+        return jsonResponse(review);
+      }
+      if (path === `/api/images/${review.image_id}`) return jsonResponse(review);
+      if (path.endsWith("/review-statistics")) return jsonResponse({});
+      if (path.endsWith("/annotations") && init?.method === "PUT") return jsonResponse(JSON.parse(String(init.body)));
+      if (path.endsWith("/promote")) {
+        promotions.push(path);
+        return jsonResponse({ ...review, review_complete: true, review_only: false });
+      }
+      if (path.endsWith("/tiles")) return jsonResponse(null);
+      return originalFetch(url, init);
+    });
+
+    const fileInput = control("Upload JPEG / PNG");
+    Object.defineProperty(fileInput, "files", { value: [new File([], review.filename, { type: "image/png" })] });
+    await act(async () => { fileInput.dispatchEvent(new Event("change", { bubbles: true })); });
+    const group = () => container.querySelector(`option[value="${review.image_id}"]`)?.parentElement?.getAttribute("label");
+    expect(group()).toBe("Review only");
+    expect(button("Add to training set").disabled).toBe(true);
+    expect(promotions).toEqual([]);
+
+    await click("Mark image review complete");
+    expect(group()).toBe("Review only");
+    expect(button("Add to training set").disabled).toBe(false);
+    expect(promotions).toEqual([]);
+
+    await click("Add to training set");
+    expect(promotions).toEqual(["/api/images/review-1/promote"]);
+    expect(group()).toBe("Training set");
+  });
+});
+
 describe("Mite overview navigation", () => {
   it("toggles crop borders and carries the selected run's contributing tiles into the source view", async () => {
     expect(container.querySelector(".tile-crop-overlay")).toBeNull();
