@@ -101,6 +101,24 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe("Perspective correction", () => {
+  it("toggles corner placement with a button", async () => {
+    await click("Annotate");
+    await change("Image", source.image_id);
+    expect(button("Place corners").getAttribute("aria-pressed")).toBe("false");
+    expect(container.textContent).not.toContain("Clear corner points");
+
+    await click("Place corners");
+    expect(button("Place corners").getAttribute("aria-pressed")).toBe("true");
+    expect(button("Clear corner points").disabled).toBe(false);
+    expect(button("Generate corrected image").disabled).toBe(true);
+
+    await click("Place corners");
+    expect(button("Place corners").getAttribute("aria-pressed")).toBe("false");
+    expect(container.textContent).not.toContain("Clear corner points");
+  });
+});
+
 describe("Review-only images", () => {
   it("uploads for review by default and moves the image to the training group only after promotion", async () => {
     await click("Annotate");

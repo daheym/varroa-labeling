@@ -733,19 +733,19 @@ export default function App() {
                 width; the right edge is the height. Click to place corners and
                 drag to refine them.
               </p>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={perspective}
-                  disabled={busy}
-                  onChange={(e) => {
-                    setPerspective(e.target.checked);
-                    setCorrected(false);
-                    select(null);
-                  }}
-                />{" "}
+              <button
+                type="button"
+                className="corner-placement"
+                aria-pressed={perspective}
+                disabled={busy}
+                onClick={() => {
+                  setPerspective(active => !active);
+                  setCorrected(false);
+                  select(null);
+                }}
+              >
                 Place corners
-              </label>
+              </button>
               {perspective && (
                 <>
                   <button disabled={busy} onClick={() => setCorners([])}>
