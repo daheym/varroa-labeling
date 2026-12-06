@@ -408,6 +408,44 @@ details.tool-section > summary {
   font-weight: 600;
   color: #c6d2df;
 }
+.donation-previews {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  max-height: 360px;
+  overflow: auto;
+  padding: 2px;
+  margin: 8px 0;
+}
+.donation-preview {
+  min-width: 0;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid #536273;
+  border-radius: 4px;
+  background: #19212b;
+}
+.donation-preview:has(input:checked) {
+  border-color: #73d7c0;
+}
+.donation-preview img {
+  display: block;
+  width: 100%;
+  height: 82px;
+  object-fit: contain;
+  background: #11151b;
+}
+.donation-preview span {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  margin-top: 4px;
+}
+.donation-preview input {
+  vertical-align: middle;
+}
 details.sidebar-tools {
   border-top: 1px solid #43505d;
   margin-top: 12px;

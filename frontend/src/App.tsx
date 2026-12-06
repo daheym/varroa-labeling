@@ -6,6 +6,13 @@ import { api, json } from "./api";
 import { followPrediction, requestPrediction } from "./prediction";
 
 type WorkflowStep = "image" | "prepare" | "annotate" | "finish" | "exchange" | "train";
+type DonationImage = { id: string; filename: string; already_imported: boolean };
+type DonationImportResult = {
+  imported_image_ids: string[];
+  skipped: number;
+  discarded: number;
+  errors: string[];
+};
 
 export default function App() {
   const [page, setPage] = useState<"annotate" | "overview">("annotate");
@@ -29,6 +36,11 @@ export default function App() {
   const editable = corrected || doc?.coordinate_space === "original";
   const [uploadPurpose, setUploadPurpose] = useState<"review" | "training">("review");
   const [reviewBundleDirectory, setReviewBundleDirectory] = useState("");
+  const [donationImages, setDonationImages] = useState<DonationImage[] | null>(null);
+  const [selectedDonations, setSelectedDonations] = useState<string[]>([]);
+  const [deleteUnusedDonations, setDeleteUnusedDonations] = useState(false);
+  const availableDonations = donationImages?.filter(image => !image.already_imported) ?? [];
+  const unusedDonations = availableDonations.filter(image => !selectedDonations.includes(image.id));
   const [exchangeDirectory, setExchangeDirectory] = useState("");
   const [exchangeVersion, setExchangeVersion] = useState("2026-09-12-001");
   const [reviewStats, setReviewStats] = useState<Record<string, number | string> | null>(null);
@@ -304,17 +316,45 @@ export default function App() {
   async function refreshTrainingStatus() {
     setTrainingStatus(await api<TrainingStatus>("/api/models/train"));
   }
-  async function importReviewBundle() {
+  function clearDonationPreview() {
+    setDonationImages(null);
+    setSelectedDonations([]);
+    setDeleteUnusedDonations(false);
+  }
+  async function previewReviewBundle() {
     await run(async () => {
-      await flush();
-      const result = await api<{ imported_image_ids: string[]; skipped: number; errors: string[] }>(
-        "/api/exchange/import-review",
+      clearDonationPreview();
+      const { images } = await api<{ images: DonationImage[] }>(
+        "/api/exchange/preview-review",
         json({ directory: reviewBundleDirectory.trim() }),
       );
-      setList(await api<Doc[]>("/api/images"));
-      const first = result.imported_image_ids[0];
-      if (first) await load(first);
-      setStatus(`Imported ${result.imported_image_ids.length} for review. Already in the workspace: ${result.skipped}.`);
+      setDonationImages(images);
+      setSelectedDonations(images.filter(image => !image.already_imported).map(image => image.id));
+    });
+  }
+  async function importReviewBundle() {
+    const discardIds = deleteUnusedDonations ? unusedDonations.map(image => image.id) : [];
+    if (!selectedDonations.length && !discardIds.length) return;
+    if (discardIds.length && !window.confirm(
+      `Permanently delete ${discardIds.length} unselected image(s) and their sidecars from this local batch?`,
+    )) return;
+    await run(async () => {
+      await flush();
+      const result = await api<DonationImportResult>(
+        "/api/exchange/import-review",
+        json({
+          directory: reviewBundleDirectory.trim(),
+          image_ids: selectedDonations,
+          discard_image_ids: discardIds,
+        }),
+      );
+      clearDonationPreview();
+      if (result.imported_image_ids.length) {
+        setList(await api<Doc[]>("/api/images"));
+        await load(result.imported_image_ids[0]);
+      }
+      const discarded = result.discarded ? ` Deleted ${result.discarded} from the local batch.` : "";
+      setStatus(`Imported ${result.imported_image_ids.length} for review.${discarded}`);
       if (result.errors.length) setError(result.errors.join("\n"));
     });
   }
@@ -598,13 +638,76 @@ export default function App() {
                   <input
                     disabled={busy}
                     value={reviewBundleDirectory}
-                    onChange={(e) => setReviewBundleDirectory(e.currentTarget.value)}
+                    onChange={(e) => {
+                      setReviewBundleDirectory(e.currentTarget.value);
+                      clearDonationPreview();
+                    }}
                   />
                 </label>
-                <button disabled={busy || !reviewBundleDirectory.trim()} onClick={() => void importReviewBundle()}>
-                  Import for review
+                <button disabled={busy || !reviewBundleDirectory.trim()} onClick={() => void previewReviewBundle()}>
+                  Preview batch
                 </button>
-                <p>Enter the local batch folder containing the donation manifest.</p>
+                {donationImages && (
+                  donationImages.length === 0 ? <p>This batch is empty.</p> : (
+                    <fieldset disabled={busy}>
+                      {availableDonations.length > 0 && (
+                        <>
+                          <p aria-live="polite">{selectedDonations.length} of {availableDonations.length} new images selected</p>
+                          <div className="buttons">
+                            <button onClick={() => setSelectedDonations(availableDonations.map(image => image.id))}>Select all</button>
+                            <button onClick={() => setSelectedDonations([])}>Clear</button>
+                          </div>
+                        </>
+                      )}
+                      <div className="donation-previews">
+                        {donationImages.map(image => (
+                          <label key={image.id} className="donation-preview" title={image.filename}>
+                            <img
+                              src={`/api/exchange/review-thumbnail?${new URLSearchParams({
+                                directory: reviewBundleDirectory.trim(),
+                                image_id: image.id,
+                              })}`}
+                              alt={`Preview of ${image.filename}`}
+                              loading="lazy"
+                            />
+                            <span>
+                              {!image.already_imported && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Import ${image.filename}`}
+                                  checked={selectedDonations.includes(image.id)}
+                                  onChange={event => {
+                                    const checked = event.currentTarget.checked;
+                                    setSelectedDonations(ids => checked ? [...ids, image.id] : ids.filter(id => id !== image.id));
+                                  }}
+                                />
+                              )}
+                              {image.already_imported ? "Already imported" : image.filename}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                      {availableDonations.length > 0 && (
+                        <>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={deleteUnusedDonations}
+                              onChange={event => setDeleteUnusedDonations(event.currentTarget.checked)}
+                            /> Delete unused
+                          </label>
+                          {deleteUnusedDonations && <p>{unusedDonations.length} unselected images will be deleted from this local batch.</p>}
+                          <button
+                            disabled={!selectedDonations.length && !(deleteUnusedDonations && unusedDonations.length)}
+                            onClick={() => void importReviewBundle()}
+                          >
+                            {selectedDonations.length ? "Import selected for review" : "Delete unused images"}
+                          </button>
+                        </>
+                      )}
+                    </fieldset>
+                  )
+                )}
               </details>
             </div>
           </details>

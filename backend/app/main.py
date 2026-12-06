@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import uuid
@@ -11,7 +12,7 @@ from tempfile import TemporaryFile
 
 from PIL import Image, ImageOps
 from fastapi import FastAPI, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from .models import Document, Candidates, Corners, Effort, PredictionRequest, PredictionJobRequest, ResetConfirmation
 from .detector import (
     DetectorUnavailable,
@@ -741,10 +742,18 @@ def start_prediction(image_id: str, payload: PredictionJobRequest):
 
 
 # Linked directories are deliberately local filesystem operations, like the existing data store.
-from .exchange import export_bundle, import_predictions, review_bundle_manifest, review_bundle_image, statistics
+from .exchange import (
+    discard_review_images, export_bundle, import_predictions, review_bundle_image,
+    review_bundle_image_path, review_bundle_manifest, statistics,
+)
 
 class DirectoryRequest(BaseModel):
     directory: str
+
+
+class ReviewImportRequest(DirectoryRequest):
+    image_ids: list[str] | None = None
+    discard_image_ids: list[str] = Field(default_factory=list)
 
 
 class ExchangeRequest(DirectoryRequest):
@@ -773,17 +782,73 @@ def exchange_import(payload: DirectoryRequest):
             raise HTTPException(422, str(exc)) from exc
 
 
-@app.post('/api/exchange/import-review')
-def exchange_import_review(payload: DirectoryRequest):
+def donation_bundle(folder):
     try:
-        directory, manifest = review_bundle_manifest(payload.directory)
+        directory, manifest = review_bundle_manifest(folder)
         validate_donation_source(directory, DONATION_ENVIRONMENT)
+        return directory, manifest
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    imported, skipped, errors = [], 0, []
+
+@app.post('/api/exchange/preview-review')
+def exchange_preview_review(payload: DirectoryRequest):
     with lock:
+        _, manifest = donation_bundle(payload.directory)
+        return {"images": [
+            {"id": entry.id, "filename": entry.filename, "already_imported": donation_in_workspace(entry.id)}
+            for entry in manifest.images
+        ]}
+
+
+def donation_in_workspace(image_id):
+    try:
+        canonical_id = str(uuid.UUID(image_id))
+    except ValueError:
+        return False
+    return path(canonical_id).is_file()
+
+
+@app.get('/api/exchange/review-thumbnail')
+def exchange_review_thumbnail(directory: str, image_id: str):
+    try:
+        with lock:
+            root, manifest = donation_bundle(directory)
+            entry = next((entry for entry in manifest.images if entry.id == image_id), None)
+            if entry is None:
+                raise HTTPException(404, 'Unknown donation image')
+            with Image.open(review_bundle_image_path(root, entry)) as source:
+                if source.format not in ('JPEG', 'PNG'):
+                    raise ValueError('Expected JPEG or PNG')
+                source.draft('RGB', (360, 360))
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail((360, 360))
+                output = io.BytesIO()
+                image.convert('RGB').save(output, 'JPEG', quality=82)
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, 'Could not load donation thumbnail') from exc
+    return Response(output.getvalue(), media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/api/exchange/import-review')
+def exchange_import_review(payload: ReviewImportRequest):
+    imported, skipped, errors, discarded = [], 0, [], 0
+    with lock:
+        directory, manifest = donation_bundle(payload.directory)
+        entries = {entry.id: entry for entry in manifest.images}
+        selected_ids = set(entries) if payload.image_ids is None else set(payload.image_ids)
+        discarded_ids = set(payload.discard_image_ids)
+        if not (selected_ids | discarded_ids) <= entries.keys() or selected_ids & discarded_ids:
+            raise HTTPException(422, 'Donation selection is stale or invalid. Preview the batch again.')
+        if discarded_ids:
+            workspace = ROOT.resolve()
+            if directory.is_relative_to(workspace) or workspace.is_relative_to(directory):
+                raise HTTPException(422, 'Delete unused requires a batch outside workspace data')
+            if any(donation_in_workspace(image_id) for image_id in discarded_ids):
+                raise HTTPException(409, 'An unused image is already in the workspace. Preview the batch again.')
         for entry in manifest.images:
+            if entry.id not in selected_ids:
+                continue
             try:
                 image_id = str(uuid.UUID(entry.id))
                 if path(image_id).is_file():
@@ -797,7 +862,19 @@ def exchange_import_review(payload: DirectoryRequest):
             except (HTTPException, ValueError, OSError) as exc:
                 message = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 errors.append(f'{entry.filename}: {message}')
-    return {'imported_image_ids': imported, 'skipped': skipped, 'errors': errors}
+        if discarded_ids:
+            if errors:
+                errors.append('Unused images were kept because some selected images failed to import.')
+            else:
+                try:
+                    discard_review_images(directory, manifest, discarded_ids)
+                    discarded = len(discarded_ids)
+                except (ValueError, OSError) as exc:
+                    errors.append(f'Could not finish deleting unused images: {exc}')
+    result = {'imported_image_ids': imported, 'skipped': skipped, 'errors': errors}
+    if payload.image_ids is not None:
+        result['discarded'] = discarded
+    return result
 
 @app.get('/api/images/{image_id}/review-statistics')
 def review_statistics(image_id: str):

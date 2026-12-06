@@ -187,6 +187,67 @@ def test_donation_workspace_cannot_switch_environments(tmp_path):
             bind_donation_workspace(root, environment)
 
 
+def test_donation_preview_and_selective_cleanup(client, tmp_path):
+    bundle = tmp_path / "training-export"
+    for folder in ("images", "annotations", "reviews"):
+        (bundle / folder).mkdir(parents=True)
+    first, second, unused = [str(uuid4()) for _ in range(3)]
+    entries = []
+    for image_id in (first, second, unused):
+        filename = f"{image_id}.jpg"
+        sidecar = f"{image_id}.json"
+        Image.new("RGB", (800, 400), "white").save(bundle / "images" / filename)
+        dump(bundle / "annotations" / sidecar, {
+            "schema_version": "1.0", "perspective": None, "annotations": [],
+            "image": {"id": image_id, "filename": filename, "width": 800, "height": 400},
+        }, AnnotationFile)
+        (bundle / "reviews" / sidecar).write_text("{}", encoding="utf-8")
+        entries.append({"id": image_id, "filename": filename, "annotation_file": sidecar})
+    dump(bundle / "manifest.json", {
+        "schema_version": "1.0", "dataset_version": "test", "created_at": "2026-11-22T12:00:00Z",
+        "purpose": "unreviewed", "images": entries, "reviewed_image_ids": [unused],
+    }, Manifest)
+    provenance = bundle / "training-export.jsonl"
+    provenance.write_text("".join(json.dumps({"trainingImageId": row["id"]}) + "\n" for row in entries),
+                          encoding="utf-8")
+    payload = {"directory": str(bundle)}
+    preview_url = "/api/exchange/preview-review"
+    import_url = "/api/exchange/import-review"
+    preview = client.post(preview_url, json=payload).json()["images"]
+    assert [row["id"] for row in preview] == [first, second, unused]
+    assert not any(row["already_imported"] for row in preview)
+    assert not client.get("/api/images").json()
+    thumbnail = client.get("/api/exchange/review-thumbnail", params={**payload, "image_id": first})
+    assert thumbnail.status_code == 200 and thumbnail.headers["Content-Type"] == "image/jpeg"
+    with Image.open(io.BytesIO(thumbnail.content)) as image:
+        assert image.size == (360, 180)
+
+    result = client.post(import_url, json={**payload, "image_ids": [first]}).json()
+    assert result == {"imported_image_ids": [first], "skipped": 0, "discarded": 0, "errors": []}
+    assert len(load_bundle(bundle)[0].images) == 3
+    assert client.post(preview_url, json=payload).json()["images"][0]["already_imported"]
+
+    image_path = bundle / "images" / f"{second}.jpg"
+    original = image_path.read_bytes()
+    image_path.write_bytes(b"invalid image")
+    selection = {**payload, "image_ids": [second], "discard_image_ids": [unused]}
+    failed = client.post(import_url, json=selection).json()
+    assert failed["discarded"] == 0 and failed["errors"]
+    assert (bundle / "images" / f"{unused}.jpg").exists()
+
+    image_path.write_bytes(original)
+    result = client.post(import_url, json=selection).json()
+    assert result == {"imported_image_ids": [second], "skipped": 0, "discarded": 1, "errors": []}
+    remaining, _ = load_bundle(bundle)
+    assert [entry.id for entry in remaining.images] == [first, second]
+    assert remaining.reviewed_image_ids == []
+    assert unused not in provenance.read_text("utf-8")
+    assert not (bundle / "images" / f"{unused}.jpg").exists()
+    assert not (bundle / "annotations" / f"{unused}.json").exists()
+    assert not (bundle / "reviews" / f"{unused}.json").exists()
+    assert client.post(import_url, json=selection).status_code == 422
+
+
 def test_exif_original_bytes_and_coordinates(client,tmp_path):
     data=io.BytesIO()
     exif=Image.Exif();exif[274]=6

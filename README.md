@@ -47,7 +47,12 @@ Run `scripts/export-varroa-training-images.ps1` in the sibling `imker-app`
 repository to download donations. It stages an unreviewed batch under
 `../varroa-training/incoming/review` by default. In this app, open **Choose image
 → Import donated images** and enter the specific `training-export-…` folder
-containing `manifest.json`. Imported donations appear under **Review only**.
+containing `manifest.json`. Click **Preview batch** to see thumbnails, choose
+images, then click **Import selected for review**. New images start selected.
+**Delete unused** permanently removes unselected new images and their sidecars
+from the local batch once selected imports succeed. Clear the selection to
+discard the batch's remaining new images without importing any. Already
+imported images stay in the batch. Imported donations appear under **Review only**.
 The app uses the donated board corners and dimensions to generate the corrected
 view at the local model scale. Request predictions in **Model review mode** to
 evaluate the selected model. The download retains the earlier detection results
@@ -60,7 +65,9 @@ set `VARROA_DONATION_ENVIRONMENT` to the corresponding lowercase value
 (`local`, `staging` or `production`) and select a dedicated
 `VARROA_DATA_DIR` for that environment. Keep distinct training/run roots for
 testing. Import a specific `training-export-r2-…` folder. A scoped workspace
-accepts donations tagged for its own environment. The default unscoped
+accepts donations tagged for its own environment. Finish any receipt-based R2
+cleanup before using **Delete unused** on that batch. The retriever verifies
+the original local files and checksums. The default unscoped
 workspace continues to accept legacy Supabase batches.
 
 Check the full original for suitability and personal information before

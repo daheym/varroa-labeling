@@ -4,6 +4,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import mkdtemp
 from PIL import Image, ImageOps
 from .interchange import AnnotationFile, ImageInfo, Manifest, ReviewFile, validate, dump, load_bundle
 from .models import Annotation, Corners
@@ -78,16 +79,26 @@ def statistics(root, doc):
 
 def review_bundle_manifest(directory):
     root = Path(directory).resolve()
-    manifest = validate(json.loads((root / "manifest.json").read_text("utf-8")), Manifest)
+    payload = json.loads((root / "manifest.json").read_text("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a donation manifest object")
+    manifest = validate(payload, Manifest)
     if manifest.purpose != "unreviewed":
         raise ValueError("Expected an unreviewed image bundle")
     return root, manifest
 
 
-def review_bundle_image(root, entry):
+def review_bundle_image_path(root, entry):
     source = (root / "images" / entry.filename).resolve()
+    if not source.is_relative_to(root):
+        raise ValueError("Bundle path escapes the review folder")
+    return source
+
+
+def review_bundle_image(root, entry):
+    source = review_bundle_image_path(root, entry)
     sidecar = (root / "annotations" / entry.annotation_file).resolve()
-    if not source.is_relative_to(root) or not sidecar.is_relative_to(root):
+    if not sidecar.is_relative_to(root):
         raise ValueError("Bundle path escapes the review folder")
     payload = json.loads(sidecar.read_text("utf-8"))
     if not isinstance(payload, dict) or payload.get("schema_version") != "1.0":
@@ -109,6 +120,65 @@ def review_bundle_image(root, entry):
                           physical_width_mm=metadata.get("physical_width_mm"),
                           physical_height_mm=metadata.get("physical_height_mm"))
     return source, info, corners
+
+
+def discard_review_images(root, manifest, discarded_ids):
+    """Prune the local bundle, keeping its remaining files and indexes usable."""
+    manifest_path = root / "manifest.json"
+    provenance = root / "training-export.jsonl"
+    paths = []
+    for entry in manifest.images:
+        if entry.id in discarded_ids:
+            paths.extend((root / "images" / entry.filename,
+                          root / "annotations" / entry.annotation_file,
+                          root / "reviews" / (entry.id + ".json")))
+    for file in [manifest_path, provenance, *paths]:
+        if file.resolve() != file or (file.exists() and not file.is_file()):
+            raise ValueError("Delete unused requires regular files inside the donation batch")
+
+    updated = manifest.model_dump()
+    updated["images"] = [entry for entry in updated["images"] if entry["id"] not in discarded_ids]
+    updated["reviewed_image_ids"] = [
+        image_id for image_id in manifest.reviewed_image_ids if image_id not in discarded_ids
+    ]
+    retained_lines = None
+    if provenance.is_file():
+        retained_lines = []
+        for line in provenance.read_text("utf-8").splitlines(keepends=True):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if not isinstance(record, dict) or not isinstance(record.get("trainingImageId"), str):
+                raise ValueError("Invalid training-export provenance")
+            if record["trainingImageId"] not in discarded_ids:
+                retained_lines.append(line)
+
+    # Stage on the same volume so file moves and replacement of the indexes are atomic.
+    staging = Path(mkdtemp(prefix=".discard-", dir=root))
+    moved = []
+    provenance_replaced = False
+    try:
+        dump(staging / "manifest.json", updated, Manifest)
+        if retained_lines is not None:
+            (staging / "provenance.jsonl").write_text("".join(retained_lines), encoding="utf-8")
+            shutil.copyfile(provenance, staging / "original-provenance.jsonl")
+        for file in paths:
+            if file.is_file():
+                temporary = staging / str(len(moved))
+                file.replace(temporary)
+                moved.append((file, temporary))
+        if retained_lines is not None:
+            (staging / "provenance.jsonl").replace(provenance)
+            provenance_replaced = True
+        (staging / "manifest.json").replace(manifest_path)
+    except (ValueError, OSError):
+        for original, temporary in reversed(moved):
+            temporary.replace(original)
+        if provenance_replaced:
+            (staging / "original-provenance.jsonl").replace(provenance)
+        shutil.rmtree(staging)
+        raise
+    shutil.rmtree(staging)
 
 
 def export_bundle(root, documents, output, dataset_version, purpose, storage_root):
