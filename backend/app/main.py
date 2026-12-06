@@ -315,7 +315,8 @@ def upload(file: UploadFile, purpose: Literal['training', 'review'] = Form('trai
         return store_image(file.file, file.filename or 'Image', str(uuid.uuid4()), purpose == 'review')
 
 
-def store_image(stream, filename, image_id, review_only, expected_size=None, corners=None, *, sanitize=False):
+def store_image(stream, filename, image_id, review_only, expected_size=None, corners=None, *, sanitize=False,
+                saved_annotations=(), saved_canvas=None):
     root = ROOT / 'review' if review_only else ROOT
     for folder in ('images', 'corrected', 'annotations'):
         (root / folder).mkdir(parents=True, exist_ok=True)
@@ -350,6 +351,9 @@ def store_image(stream, filename, image_id, review_only, expected_size=None, cor
                        review_only=review_only)
         if corners is not None:
             correct_document(doc, corners)
+        if saved_annotations:
+            place_donation_annotations(doc, saved_annotations, saved_canvas)
+            validate_points(doc)
         write(doc)
         complete = True
         return doc
@@ -490,8 +494,6 @@ def save(image_id: str, doc: Document):
                 if (a.x, a.y) != (previous.x, previous.y):
                     a.reviewed = True
                     a.bbox = None  # A point correction invalidates the original detection box.
-            if a.source == 'human' and not a.reviewed:
-                raise HTTPException(422, 'Human annotations must be reviewed')
         if doc.review_complete and any(not a.reviewed for a in doc.annotations):
             raise HTTPException(422, 'Unreviewed predictions remain')
         doc.perspective = old.perspective
@@ -743,7 +745,7 @@ def start_prediction(image_id: str, payload: PredictionJobRequest):
 
 # Linked directories are deliberately local filesystem operations, like the existing data store.
 from .exchange import (
-    discard_review_images, export_bundle, import_predictions, review_bundle_image,
+    discard_review_images, export_bundle, import_predictions, place_donation_annotations, review_bundle_image,
     review_bundle_image_path, review_bundle_manifest, statistics,
 )
 
@@ -754,6 +756,7 @@ class DirectoryRequest(BaseModel):
 class ReviewImportRequest(DirectoryRequest):
     image_ids: list[str] | None = None
     discard_image_ids: list[str] = Field(default_factory=list)
+    load_saved_annotations: bool = False
 
 
 class ExchangeRequest(DirectoryRequest):
@@ -795,10 +798,13 @@ def donation_bundle(folder):
 def exchange_preview_review(payload: DirectoryRequest):
     with lock:
         _, manifest = donation_bundle(payload.directory)
-        return {"images": [
-            {"id": entry.id, "filename": entry.filename, "already_imported": donation_in_workspace(entry.id)}
-            for entry in manifest.images
-        ]}
+        return {
+            "supports_saved_annotations": True,
+            "images": [
+                {"id": entry.id, "filename": entry.filename, "already_imported": donation_in_workspace(entry.id)}
+                for entry in manifest.images
+            ],
+        }
 
 
 def donation_in_workspace(image_id):
@@ -854,10 +860,12 @@ def exchange_import_review(payload: ReviewImportRequest):
                 if path(image_id).is_file():
                     skipped += 1
                     continue
-                source, info, corners = review_bundle_image(directory, entry)
+                source, info, corners, annotations, saved_canvas = review_bundle_image(
+                    directory, entry, payload.load_saved_annotations)
                 with source.open('rb') as stream:
                     store_image(stream, f'{image_id}.png', image_id, review_only=True,
-                                expected_size=(info.width, info.height), corners=corners, sanitize=True)
+                                expected_size=(info.width, info.height), corners=corners, sanitize=True,
+                                saved_annotations=annotations, saved_canvas=saved_canvas)
                 imported.append(image_id)
             except (HTTPException, ValueError, OSError) as exc:
                 message = exc.detail if isinstance(exc, HTTPException) else str(exc)

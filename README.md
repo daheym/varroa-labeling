@@ -54,8 +54,10 @@ from the local batch once selected imports succeed. Clear the selection to
 discard the batch's remaining new images without importing any. Already
 imported images stay in the batch. Imported donations appear under **Review only**.
 The app uses the donated board corners and dimensions to generate the corrected
-view at the local model scale. Request predictions in **Model review mode** to
-evaluate the selected model. The download retains the earlier detection results
+view at the local model scale. Choose **Load saved annotations as unreviewed**
+to open the saved model detections and manual marks as blue markers in that
+view. Each needs review in this workspace. With the option off, request
+predictions in **Model review mode** to evaluate the selected model. The download retains the earlier detection results
 and provenance in its sidecar files. Re-importing a batch skips image IDs
 already in the workspace.
 

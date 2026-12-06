@@ -187,6 +187,52 @@ def test_donation_workspace_cannot_switch_environments(tmp_path):
             bind_donation_workspace(root, environment)
 
 
+def test_saved_donation_annotations_open_unreviewed_at_local_scale(client, tmp_path):
+    image_id = str(uuid4())
+    bundle = tmp_path / "training-export"
+    (bundle / "images").mkdir(parents=True)
+    filename = f"{image_id}.png"
+    sidecar = f"{image_id}.json"
+    Image.new("RGB", (120, 80), "white").save(bundle / "images" / filename)
+    dump(bundle / "manifest.json", {
+        "schema_version": "1.0", "dataset_version": "saved-test", "created_at": "2026-11-22T12:00:00Z",
+        "purpose": "unreviewed", "reviewed_image_ids": [],
+        "images": [{"id": image_id, "filename": filename, "annotation_file": sidecar}],
+    }, Manifest)
+    (bundle / "annotations").mkdir()
+    (bundle / "annotations" / sidecar).write_text(json.dumps({
+        "schema_version": "1.0",
+        "image": {"id": image_id, "filename": filename, "width": 120, "height": 80},
+        "perspective": {"coordinate_space": "canonical", "output_width": 120, "output_height": 80,
+                        "physical_width_mm": 30, "physical_height_mm": 20,
+                        "source_points": [[0, 0], [119, 0], [119, 79], [0, 79]]},
+        "annotations": [
+            {"id": "predicted", "class": "varroa", "source": "model", "x": 90, "y": 20,
+             "bbox": {"x": 85, "y": 15, "width": 10, "height": 10}, "confidence": .8,
+             "model_version": "donor-model", "reviewed": True},
+            {"id": "manual", "class": "varroa", "source": "human", "x": 30, "y": 40,
+             "confidence": None, "model_version": None, "reviewed": True},
+        ],
+    }), encoding="utf-8")
+    response = client.post("/api/exchange/import-review", json={
+        "directory": str(bundle), "load_saved_annotations": True,
+    })
+    assert response.json() == {"imported_image_ids": [image_id], "skipped": 0, "errors": []}
+    url = f"/api/images/{image_id}"
+    doc = client.get(url).json()
+    assert doc["review_only"] and not doc["review_complete"]
+    assert doc["model_version"] == "donor-model"
+    prediction, manual = doc["annotations"]
+    assert prediction["confidence"] == .8 and prediction["bbox"]
+    assert manual["source"] == "human"
+    assert not prediction["reviewed"] and not manual["reviewed"]
+    assert prediction["x"] == pytest.approx(doc["perspective"]["output_width"] * .75)
+    assert prediction["y"] == pytest.approx(doc["perspective"]["output_height"] * .25)
+    assert client.put(url + "/annotations", json=doc).status_code == 200
+    manual["reviewed"] = True
+    assert client.put(url + "/annotations", json=doc).json()["annotations"][1]["reviewed"]
+
+
 def test_donation_preview_and_selective_cleanup(client, tmp_path):
     bundle = tmp_path / "training-export"
     for folder in ("images", "annotations", "reviews"):

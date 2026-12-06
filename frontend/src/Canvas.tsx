@@ -227,18 +227,18 @@ export default function Canvas(p: Props) {
                 stroke={
                   p.selected === a.id
                     ? "#fff"
-                    : a.source === "model" && !a.reviewed
+                    : !a.reviewed
                       ? "#248cff"
                       : "#3ff3a2"
                 }
                 fill={
-                  a.source === "model" && !a.reviewed
+                  !a.reviewed
                     ? "#248cff30"
                     : "#3ff3a230"
                 }
                 strokeWidth={2 / view.scale}
                 dash={
-                  a.source === "model" && !a.reviewed
+                  !a.reviewed
                     ? [3 / view.scale, 2 / view.scale]
                     : undefined
                 }

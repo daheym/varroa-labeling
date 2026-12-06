@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import mkdtemp
 from PIL import Image, ImageOps
-from .interchange import AnnotationFile, ImageInfo, Manifest, ReviewFile, validate, dump, load_bundle
+from .interchange import AnnotationFile, ImageInfo, Manifest, Mite, ReviewFile, validate, dump, load_bundle
 from .models import Annotation, Corners
 from .perspective import transform_points
 
@@ -95,7 +95,7 @@ def review_bundle_image_path(root, entry):
     return source
 
 
-def review_bundle_image(root, entry):
+def review_bundle_image(root, entry, load_saved_annotations=False):
     source = review_bundle_image_path(root, entry)
     sidecar = (root / "annotations" / entry.annotation_file).resolve()
     if not sidecar.is_relative_to(root):
@@ -106,8 +106,6 @@ def review_bundle_image(root, entry):
     info = ImageInfo.model_validate(payload.get("image"))
     if (info.id, info.filename) != (entry.id, entry.filename):
         raise ValueError("Manifest and annotation image identity differ")
-    # Donations store the previous model's boxes in canonical pixels. Keep those
-    # in the source bundle and use only the board geometry for a fresh review.
     metadata = payload.get("perspective")
     corners = None
     if metadata is not None:
@@ -119,7 +117,57 @@ def review_bundle_image(root, entry):
         corners = Corners(corners=[dict(x=x, y=y) for x, y in points],
                           physical_width_mm=metadata.get("physical_width_mm"),
                           physical_height_mm=metadata.get("physical_height_mm"))
-    return source, info, corners
+    annotations = []
+    saved_canvas = None
+    if load_saved_annotations:
+        rows = payload.get("annotations")
+        if not isinstance(rows, list):
+            raise ValueError("Expected saved annotations in the donation sidecar")
+        annotations = [Mite.model_validate(row) for row in rows]
+        # Donation exporters write canonical coordinates. Labeling's own
+        # exchanges include the corrected file reference and use source pixels.
+        if annotations and metadata and metadata.get("coordinate_space") == "canonical" and "file" not in metadata:
+            saved_canvas = (metadata.get("output_width"), metadata.get("output_height"))
+            if any(type(size) is not int or size <= 0 for size in saved_canvas):
+                raise ValueError("Saved canonical annotations require valid output dimensions")
+    return source, info, corners, annotations, saved_canvas
+
+
+def place_donation_annotations(doc, annotations, saved_canvas):
+    versions = {item.model_version for item in annotations if item.source == "model"}
+    if versions:
+        doc.model_version = next(iter(versions)) if len(versions) == 1 else "Saved donation annotations"
+    for item in annotations:
+        x, y = item.x, item.y
+        bbox = item.bbox.model_dump() if item.bbox else None
+        if saved_canvas:
+            width, height = saved_canvas
+            scale_x = doc.perspective["output_width"] / width
+            scale_y = doc.perspective["output_height"] / height
+            x, y = x * scale_x, y * scale_y
+            if item.bbox:
+                # Exchange boxes are stored in original pixels, even when the
+                # editable center uses the corrected view's coordinates.
+                left, top = item.bbox.x, item.bbox.y
+                right, bottom = left + item.bbox.width, top + item.bbox.height
+                points = transform_points(
+                    [(u * scale_x, v * scale_y) for u, v in
+                     ((left, top), (right, top), (right, bottom), (left, bottom))],
+                    doc.perspective["inverse_homography"],
+                )
+                xs, ys = zip(*points)
+                min_x, max_x = max(0, min(xs)), min(doc.original_width, max(xs))
+                min_y, max_y = max(0, min(ys)), min(doc.original_height, max(ys))
+                bbox = (dict(x=min_x, y=min_y, width=max_x - min_x, height=max_y - min_y)
+                        if max_x > min_x and max_y > min_y else None)
+        else:
+            if x >= doc.original_width or y >= doc.original_height:
+                raise ValueError("Saved annotation outside original image")
+            if doc.coordinate_space == "canonical":
+                (x, y), = transform_points([(x, y)], doc.perspective["homography"])
+        doc.annotations.append(Annotation(id=item.id, x=x, y=y, source=item.source,
+                                          model_version=item.model_version, confidence=item.confidence,
+                                          bbox=bbox, reviewed=False))
 
 
 def discard_review_images(root, manifest, discarded_ids):

@@ -7,6 +7,7 @@ import { followPrediction, requestPrediction } from "./prediction";
 
 type WorkflowStep = "image" | "prepare" | "annotate" | "finish" | "exchange" | "train";
 type DonationImage = { id: string; filename: string; already_imported: boolean };
+type DonationPreview = { images: DonationImage[]; supports_saved_annotations?: boolean };
 type DonationImportResult = {
   imported_image_ids: string[];
   skipped: number;
@@ -36,9 +37,12 @@ export default function App() {
   const editable = corrected || doc?.coordinate_space === "original";
   const [uploadPurpose, setUploadPurpose] = useState<"review" | "training">("review");
   const [reviewBundleDirectory, setReviewBundleDirectory] = useState("");
-  const [donationImages, setDonationImages] = useState<DonationImage[] | null>(null);
+  const [donationPreview, setDonationPreview] = useState<DonationPreview | null>(null);
   const [selectedDonations, setSelectedDonations] = useState<string[]>([]);
   const [deleteUnusedDonations, setDeleteUnusedDonations] = useState(false);
+  const [loadSavedDonationAnnotations, setLoadSavedDonationAnnotations] = useState(false);
+  const donationImages = donationPreview?.images;
+  const savedAnnotationsUnavailable = loadSavedDonationAnnotations && !donationPreview?.supports_saved_annotations;
   const availableDonations = donationImages?.filter(image => !image.already_imported) ?? [];
   const unusedDonations = availableDonations.filter(image => !selectedDonations.includes(image.id));
   const [exchangeDirectory, setExchangeDirectory] = useState("");
@@ -317,24 +321,25 @@ export default function App() {
     setTrainingStatus(await api<TrainingStatus>("/api/models/train"));
   }
   function clearDonationPreview() {
-    setDonationImages(null);
+    setDonationPreview(null);
     setSelectedDonations([]);
     setDeleteUnusedDonations(false);
+    setLoadSavedDonationAnnotations(false);
   }
   async function previewReviewBundle() {
     await run(async () => {
       clearDonationPreview();
-      const { images } = await api<{ images: DonationImage[] }>(
+      const preview = await api<DonationPreview>(
         "/api/exchange/preview-review",
         json({ directory: reviewBundleDirectory.trim() }),
       );
-      setDonationImages(images);
-      setSelectedDonations(images.filter(image => !image.already_imported).map(image => image.id));
+      setDonationPreview(preview);
+      setSelectedDonations(preview.images.filter(image => !image.already_imported).map(image => image.id));
     });
   }
   async function importReviewBundle() {
     const discardIds = deleteUnusedDonations ? unusedDonations.map(image => image.id) : [];
-    if (!selectedDonations.length && !discardIds.length) return;
+    if (savedAnnotationsUnavailable || (!selectedDonations.length && !discardIds.length)) return;
     if (discardIds.length && !window.confirm(
       `Permanently delete ${discardIds.length} unselected image(s) and their sidecars from this local batch?`,
     )) return;
@@ -346,10 +351,12 @@ export default function App() {
           directory: reviewBundleDirectory.trim(),
           image_ids: selectedDonations,
           discard_image_ids: discardIds,
+          load_saved_annotations: loadSavedDonationAnnotations,
         }),
       );
       clearDonationPreview();
       if (result.imported_image_ids.length) {
+        if (loadSavedDonationAnnotations) setAnnotationsVisible(true);
         setList(await api<Doc[]>("/api/images"));
         await load(result.imported_image_ids[0]);
       }
@@ -692,13 +699,21 @@ export default function App() {
                           <label>
                             <input
                               type="checkbox"
+                              checked={loadSavedDonationAnnotations}
+                              onChange={event => setLoadSavedDonationAnnotations(event.currentTarget.checked)}
+                            /> Load saved annotations as unreviewed
+                          </label>
+                          {savedAnnotationsUnavailable && <p>Restart the labeling backend and preview the batch again to load saved annotations.</p>}
+                          <label>
+                            <input
+                              type="checkbox"
                               checked={deleteUnusedDonations}
                               onChange={event => setDeleteUnusedDonations(event.currentTarget.checked)}
                             /> Delete unused
                           </label>
                           {deleteUnusedDonations && <p>{unusedDonations.length} unselected images will be deleted from this local batch.</p>}
                           <button
-                            disabled={!selectedDonations.length && !(deleteUnusedDonations && unusedDonations.length)}
+                            disabled={savedAnnotationsUnavailable || (!selectedDonations.length && !(deleteUnusedDonations && unusedDonations.length))}
                             onClick={() => void importReviewBundle()}
                           >
                             {selectedDonations.length ? "Import selected for review" : "Delete unused images"}
@@ -934,9 +949,9 @@ export default function App() {
                 <small>current annotations</small>
               </div>
               <div className="legend">
-                Green: human or reviewed prediction
+                Green: reviewed annotation
                 <br />
-                Blue: unreviewed prediction
+                Blue: unreviewed annotation
                 <br />
                 White: selected annotation
               </div>
@@ -1049,7 +1064,7 @@ export default function App() {
                         )
                       }
                     >
-                      Accept selected prediction
+                      Accept selected annotation
                     </button>
                     <button
                       disabled={!doc.annotations.some((a) => !a.reviewed)}
@@ -1068,7 +1083,7 @@ export default function App() {
                         });
                       }}
                     >
-                      Accept all remaining predictions
+                      Accept all remaining annotations
                     </button>
                     <button
                       type="button"
