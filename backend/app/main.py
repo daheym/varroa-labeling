@@ -7,6 +7,7 @@ import shutil
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from PIL import Image, ImageOps
 from fastapi import FastAPI, Form, HTTPException, UploadFile
@@ -313,8 +314,7 @@ def upload(file: UploadFile, purpose: Literal['training', 'review'] = Form('trai
         return store_image(file.file, file.filename or 'Image', str(uuid.uuid4()), purpose == 'review')
 
 
-def store_image(stream, filename, image_id, review_only, expected_size=None, corners=None):
-    # Stream to disk; retain the exact uploaded bytes, including EXIF metadata.
+def store_image(stream, filename, image_id, review_only, expected_size=None, corners=None, *, sanitize=False):
     root = ROOT / 'review' if review_only else ROOT
     for folder in ('images', 'corrected', 'annotations'):
         (root / folder).mkdir(parents=True, exist_ok=True)
@@ -322,23 +322,29 @@ def store_image(stream, filename, image_id, review_only, expected_size=None, cor
     size = 0
     complete = False
     try:
-        with original.open('wb') as out:
+        # Donation imports keep only decoded pixels in the workspace.
+        with (TemporaryFile(dir=root) if sanitize else original.open('w+b')) as out:
             while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 if size > 200 * 1024 * 1024:
                     raise HTTPException(413, 'Maximum upload is 200 MB')
                 out.write(chunk)
-        try:
-            with Image.open(original) as source:
-                if source.format not in ('JPEG', 'PNG'):
-                    raise HTTPException(415, 'Only JPEG and PNG are supported')
-                oriented = ImageOps.exif_transpose(source).convert('RGB')
-        except (OSError, Image.DecompressionBombError) as exc:
-            raise HTTPException(415, 'Invalid or unsupported image') from exc
+            try:
+                with Image.open(out) as source:
+                    if source.format not in ('JPEG', 'PNG'):
+                        raise HTTPException(415, 'Only JPEG and PNG are supported')
+                    oriented = ImageOps.exif_transpose(source).convert('RGB')
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise HTTPException(415, 'Invalid or unsupported image') from exc
         width, height = oriented.size
         if expected_size is not None and (width, height) != expected_size:
             raise HTTPException(422, 'Image dimensions differ from the review bundle')
-        oriented.save(root / 'images' / f'{image_id}.png')
+        normalized = root / 'images' / f'{image_id}.png'
+        if sanitize:
+            oriented.info.clear()
+        oriented.save(normalized)
+        if sanitize:
+            shutil.copyfile(normalized, original)
         doc = Document(image_id=image_id, filename=filename, original_width=width, original_height=height,
                        review_only=review_only)
         if corners is not None:
@@ -785,8 +791,8 @@ def exchange_import_review(payload: DirectoryRequest):
                     continue
                 source, info, corners = review_bundle_image(directory, entry)
                 with source.open('rb') as stream:
-                    store_image(stream, info.filename, image_id, review_only=True,
-                                expected_size=(info.width, info.height), corners=corners)
+                    store_image(stream, f'{image_id}.png', image_id, review_only=True,
+                                expected_size=(info.width, info.height), corners=corners, sanitize=True)
                 imported.append(image_id)
             except (HTTPException, ValueError, OSError) as exc:
                 message = exc.detail if isinstance(exc, HTTPException) else str(exc)

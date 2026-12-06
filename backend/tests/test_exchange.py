@@ -3,7 +3,7 @@ import json
 import copy
 from uuid import uuid4
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 from fastapi.testclient import TestClient
 from backend.app import main
 from backend.app.interchange import load_bundle, dump, AnnotationFile, Manifest
@@ -105,11 +105,20 @@ def test_empty_image_requires_explicit_review(client,tmp_path):
 @pytest.mark.parametrize("environment", [None, "production"])
 def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_path, monkeypatch, environment):
     image_id = str(uuid4())
-    filename = f"{image_id}.png"
+    filename = "identifying-test-name.png" if environment else "identifying-test-name.jpg"
     bundle = tmp_path / "training-export"
     (bundle / "images").mkdir(parents=True)
     image = bundle / "images" / filename
-    Image.new("RGB", (120, 80), "white").save(image)
+    exif = Image.Exif()
+    exif[274] = 6
+    exif[315] = "Synthetic Artist"
+    exif[34853] = {1: "N", 2: (1.0, 2.0, 3.0)}
+    if environment:
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Comment", "Synthetic device information")
+        Image.new("RGB", (80, 120), "white").save(image, exif=exif, pnginfo=info)
+    else:
+        Image.new("RGB", (80, 120), "white").save(image, exif=exif)
     manifest = {
         "schema_version": "1.0", "dataset_version": "training-export",
         "created_at": "2026-11-22T12:00:00Z", "purpose": "unreviewed",
@@ -145,7 +154,10 @@ def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_pat
     assert doc["review_only"] and not doc["review_complete"]
     assert doc["coordinate_space"] == "canonical"
     assert doc["annotations"] == [] and doc["model_version"] is None
-    assert client.get(base + "/original").content == image.read_bytes()
+    assert doc["filename"] == f"{image_id}.png"
+    with Image.open(io.BytesIO(client.get(base + "/original").content)) as original:
+        assert original.format == "PNG" and original.size == (120, 80)
+        assert not original.info and not original.getexif()
     assert client.get(base + "/corrected").status_code == 200
     assert not list((main.ROOT / "images").iterdir())
     assert not list((main.ROOT / "annotations").iterdir())
@@ -162,6 +174,9 @@ def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_pat
     assert (main.ROOT / "review" / "prediction_history" / f"{image_id}.json").is_file()
     with pytest.raises(ValueError, match="explicitly reviewed ground_truth"):
         load_bundle(bundle, training=True)
+    assert client.delete(base).status_code == 200
+    assert client.get(base).status_code == 404
+    assert not list((main.ROOT / "review" / "images").iterdir())
 
 def test_donation_workspace_cannot_switch_environments(tmp_path):
     root = tmp_path / "store"
