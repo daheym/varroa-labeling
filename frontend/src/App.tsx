@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Canvas from "./Canvas";
 import MiteOverview, { initialOverviewView } from "./MiteOverview";
+import PredictionReview from "./PredictionReview";
 import type { Doc, ModelRegistry, Point, PredictionStatus, SourceFocus, TileContext, TrainingStatus } from "./types";
 import { api, json } from "./api";
 import { followPrediction, requestPrediction } from "./prediction";
@@ -160,12 +161,17 @@ export default function App() {
   function remove() {
     const d = current.current;
     if (!d || !selected || !annotationsVisible || !(corrected || d.coordinate_space === "original")) return;
-    const a = d.annotations.find((a) => a.id === selected);
-    if (!a) return;
+    rejectAnnotation(selected);
+    select(null);
+  }
+  function rejectAnnotation(id: string) {
+    const d = current.current;
+    const a = d?.annotations.find(annotation => annotation.id === id);
+    if (!d || !a) return;
     commit(
       {
         ...d,
-        annotations: d.annotations.filter((a) => a.id !== selected),
+        annotations: d.annotations.filter(annotation => annotation.id !== id),
         rejected_predictions:
           a.source === "model"
             ? [...d.rejected_predictions, { ...a, reviewed: true }]
@@ -173,7 +179,15 @@ export default function App() {
       },
       "deletes",
     );
-    select(null);
+  }
+  function confirmAnnotation(id: string) {
+    const d = current.current;
+    if (!d?.annotations.some(annotation => annotation.id === id && !annotation.reviewed)) return;
+    commit({
+      ...d,
+      annotations: d.annotations.map(annotation => annotation.id === id
+        ? { ...annotation, reviewed: true } : annotation),
+    }, "accepts");
   }
   async function run(fn: () => Promise<void>) {
     if (operationRunning.current) return;
@@ -467,16 +481,16 @@ export default function App() {
         toggleAnnotations();
         return;
       }
-      if (e.code === "Space") {
+      if (e.code === "Space" && !(e.target instanceof Element && e.target.closest("button"))) {
         e.preventDefault();
         setSpace(true);
       }
-      if (busy || !editable) return;
+      if (busy) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         undo(e.shiftKey);
       }
-      if (e.key === "Delete" || e.key === "Backspace") {
+      if (editable && (e.key === "Delete" || e.key === "Backspace")) {
         e.preventDefault();
         remove();
       }
@@ -1052,17 +1066,7 @@ export default function App() {
                     )}
                     <button
                       disabled={!selectedAnnotation || selectedAnnotation.reviewed}
-                      onClick={() =>
-                        commit(
-                          {
-                            ...doc,
-                            annotations: doc.annotations.map((a) =>
-                              a.id === selected ? { ...a, reviewed: true } : a,
-                            ),
-                          },
-                          "accepts",
-                        )
-                      }
+                      onClick={() => { if (selected) confirmAnnotation(selected); }}
                     >
                       Accept selected annotation
                     </button>
@@ -1566,6 +1570,10 @@ export default function App() {
             </div>
           )}
         </section>
+        {doc && (mode === "review" || doc.rejected_predictions.length > 0 || doc.annotations.some(annotation => !annotation.reviewed)) && (
+          <PredictionReview key={doc.image_id} doc={doc} selected={selected} disabled={busy} onSelect={select}
+            onDecision={(id, confirmed) => confirmed ? confirmAnnotation(id) : rejectAnnotation(id)} />
+        )}
       </div>}
     </main>
   );

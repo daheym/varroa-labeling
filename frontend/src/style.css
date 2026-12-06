@@ -201,6 +201,94 @@ p {
   min-width: 0;
   position: relative;
 }
+.prediction-review-panel {
+  width: clamp(212px, 22vw, 310px);
+  border-right: 0;
+  border-left: 1px solid #38414e;
+  background: #19212b;
+}
+.prediction-review-panel h2 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 15px;
+}
+.prediction-review-progress-text {
+  margin: 6px 0 14px;
+}
+.prediction-closeup {
+  position: relative;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid #536273;
+  border-radius: 6px;
+  background: #11151b;
+}
+.prediction-closeup canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.prediction-closeup-target {
+  position: absolute;
+  inset: 42%;
+  border: 1px solid #ffdc7f;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #11151bcc;
+  pointer-events: none;
+}
+.prediction-review-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.prediction-review-views {
+  margin-top: 10px;
+}
+.prediction-review-views button[aria-pressed="true"] {
+  background: #365c70;
+  border-color: #73d7c0;
+}
+.prediction-review-actions .confirm-mite {
+  background: #1d5446;
+  border-color: #599e85;
+}
+.prediction-review-actions .confirm-mite:hover:enabled {
+  background: #286d5c;
+}
+@media (max-width: 850px) {
+  .workspace:has(.prediction-review-panel) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-rows: minmax(300px, 1fr) auto;
+    height: auto;
+    min-height: calc(100dvh - 64px);
+  }
+  .workspace:has(.prediction-review-panel) > aside:first-child {
+    grid-row: span 2;
+    width: auto;
+  }
+  .prediction-review-panel {
+    width: auto;
+    border-left: 0;
+    border-top: 1px solid #38414e;
+  }
+  .prediction-closeup {
+    max-width: 275px;
+  }
+}
+@media (max-width: 560px) {
+  .workspace:has(.prediction-review-panel) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(300px, 48dvh) auto;
+  }
+  .workspace:has(.prediction-review-panel) > aside:first-child {
+    grid-row: auto;
+    max-height: 45dvh;
+  }
+}
 .canvas-wrap {
   width: 100%;
   height: 100%;
