@@ -20,6 +20,7 @@ from .detector import (
     configured_detector,
 )
 from .perspective import build_transform, transform_points, normalize_image
+from .exchange import bind_donation_workspace, validate_donation_source
 from . import inspection
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
@@ -27,7 +28,12 @@ from typing import Literal
 NORMALIZATION = json.loads(Path(os.environ.get('VARROA_NORMALIZATION_CONFIG',
     Path(__file__).resolve().parents[2] / 'normalization.json')).read_text('utf-8'))
 
-ROOT = Path(os.environ.get('VARROA_DATA_DIR', Path(__file__).resolve().parents[2] / 'data'))
+DONATION_ENVIRONMENT = os.environ.get('VARROA_DONATION_ENVIRONMENT')
+DATA_DIR = os.environ.get('VARROA_DATA_DIR')
+if DONATION_ENVIRONMENT is not None and not DATA_DIR:
+    raise ValueError("Set a dedicated VARROA_DATA_DIR for a scoped donation workspace")
+ROOT = Path(DATA_DIR) if DATA_DIR is not None else Path(__file__).resolve().parents[2] / 'data'
+bind_donation_workspace(ROOT, DONATION_ENVIRONMENT)
 for folder in ('images', 'corrected', 'annotations'):
     (ROOT / folder).mkdir(parents=True, exist_ok=True)
 
@@ -765,6 +771,7 @@ def exchange_import(payload: DirectoryRequest):
 def exchange_import_review(payload: DirectoryRequest):
     try:
         directory, manifest = review_bundle_manifest(payload.directory)
+        validate_donation_source(directory, DONATION_ENVIRONMENT)
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
 

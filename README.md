@@ -54,6 +54,21 @@ evaluate the selected model. The download retains the earlier detection results
 and provenance in its sidecar files. Re-importing a batch skips image IDs
 already in the workspace.
 
+For Varroa Finder donations, use the same download command with `-Source R2`
+or `-Source Both` and an explicit `-Environment`. Before starting the backend,
+set `VARROA_DONATION_ENVIRONMENT` to the corresponding lowercase value
+(`local`, `staging` or `production`) and select a dedicated
+`VARROA_DATA_DIR` for that environment. Keep distinct training/run roots for
+testing. Import a specific `training-export-r2-…` folder. A scoped workspace
+accepts donations tagged for its own environment. The default unscoped
+workspace continues to accept legacy Supabase batches.
+
+Check the full original for suitability and personal information before
+annotation or promotion. For a rejected or withdrawn donation, use **Remove
+image from dataset** for this workspace and follow the operator procedure for
+the intake package, recovery copy and any derived artifacts. See
+`docs/PHASE_3D3_IMPLEMENTATION.md` in the Varroa Finder checkout.
+
 Review-only images and their edits are saved under `data/review/`, including
 after a restart. They can be exported for inference. Production training and
 ground-truth export use the training set. **Add to training set** transfers the

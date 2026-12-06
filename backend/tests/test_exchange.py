@@ -7,7 +7,7 @@ from PIL import Image
 from fastapi.testclient import TestClient
 from backend.app import main
 from backend.app.interchange import load_bundle, dump, AnnotationFile, Manifest
-from backend.app.exchange import original_annotations
+from backend.app.exchange import bind_donation_workspace, original_annotations
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
@@ -102,7 +102,8 @@ def test_empty_image_requires_explicit_review(client,tmp_path):
     assert load_bundle(tmp_path/"yes",training=True)[1][0].annotations==[]
 
 
-def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_path):
+@pytest.mark.parametrize("environment", [None, "production"])
+def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_path, monkeypatch, environment):
     image_id = str(uuid4())
     filename = f"{image_id}.png"
     bundle = tmp_path / "training-export"
@@ -129,6 +130,13 @@ def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_pat
     }), encoding="utf-8")
 
     payload = {"directory": str(bundle)}
+    if environment:
+        monkeypatch.setattr(main, "DONATION_ENVIRONMENT", environment)
+        assert client.post("/api/exchange/import-review", json=payload).status_code == 422
+        marker = bundle / ".donation-source.json"
+        marker.write_text(json.dumps({"source": "varroa-finder", "environment": "staging"}), encoding="utf-8")
+        assert client.post("/api/exchange/import-review", json=payload).status_code == 422
+        marker.write_text(json.dumps({"source": "varroa-finder", "environment": environment}), encoding="utf-8")
     response = client.post("/api/exchange/import-review", json=payload)
     assert response.status_code == 200, response.text
     assert response.json() == {"imported_image_ids": [image_id], "skipped": 0, "errors": []}
@@ -154,6 +162,14 @@ def test_donation_bundle_imports_board_geometry_into_review_only(client, tmp_pat
     assert (main.ROOT / "review" / "prediction_history" / f"{image_id}.json").is_file()
     with pytest.raises(ValueError, match="explicitly reviewed ground_truth"):
         load_bundle(bundle, training=True)
+
+def test_donation_workspace_cannot_switch_environments(tmp_path):
+    root = tmp_path / "store"
+    bind_donation_workspace(root, "staging")
+    bind_donation_workspace(root, "staging")
+    for environment in (None, "production"):
+        with pytest.raises(ValueError, match="different donation environment"):
+            bind_donation_workspace(root, environment)
 
 
 def test_exif_original_bytes_and_coordinates(client,tmp_path):

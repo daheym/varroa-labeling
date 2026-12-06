@@ -9,6 +9,36 @@ from .interchange import AnnotationFile, ImageInfo, Manifest, ReviewFile, valida
 from .models import Annotation, Corners
 from .perspective import transform_points
 
+donation_environments = {"local", "staging", "production"}
+
+def bind_donation_workspace(root, environment):
+    marker = root / ".donation-environment"
+    if environment is not None:
+        if environment not in donation_environments:
+            raise ValueError("Invalid VARROA_DONATION_ENVIRONMENT")
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            with marker.open("x", encoding="utf-8") as file:
+                file.write(environment + "\n")
+        except FileExistsError:
+            pass
+    if marker.exists() and marker.read_text("utf-8").strip() != environment:
+        raise ValueError("The review workspace belongs to a different donation environment")
+
+def validate_donation_source(directory, environment):
+    if directory.name.startswith(".partial-"):
+        raise ValueError("Choose a published donation bundle")
+    marker = directory / ".donation-source.json"
+    if not marker.is_file():
+        if environment is not None:
+            raise ValueError("This review workspace requires an environment-scoped donation bundle")
+        return
+    source = json.loads(marker.read_text("utf-8"))
+    if (not isinstance(source, dict) or source.get("source") not in ("varroa-finder", "imker-app")
+            or source.get("environment") not in ("local", "staging", "production")
+            or source["environment"] != environment):
+        raise ValueError("Donation bundle environment does not match the review workspace")
+
 def original_annotations(doc):
     result = []
     for a in doc.annotations:
